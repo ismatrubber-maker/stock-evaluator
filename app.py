@@ -46,6 +46,16 @@ Version 2.4 is a layout change for phones. The scoring is untouched:
   * Phone-sized    - two-up number tiles, charts that do not trap your finger while you scroll, larger tap
                      targets and no dependence on hovering.
 
+Version 2.4.1 keeps the app working when Yahoo's quote service refuses a shared cloud server. The scoring is untouched:
+  * Reduced-data mode - if Yahoo's quote service answers a valid symbol with almost nothing (a known pattern on
+                     shared hosts), the price comes from the daily price history, the name and sector from Yahoo's
+                     search service, and the valuation inputs from the annual statements. The result says so on
+                     screen. Nothing is rebuilt that cannot be sourced, and the next run asks the quote service again.
+  * Honest errors  - a refused quote is no longer reported as a wrong symbol, and the Technical details box says
+                     what Yahoo did answer.
+  * Layout         - the mode buttons fill the width (Pre-profit was cut off), and the page ends with some space so
+                     that the Streamlit badge does not cover the last line.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -98,8 +108,17 @@ PROJECTION_GROWTH_CAP = 1.5    # starting growth used in the venture projection 
 DEFAULT_FADE = 0.80
 DEFAULT_COST_RATIO = 0.60
 
+# Reduced-data mode (version 2.4.1): used only when Yahoo's quote service does not answer a symbol.
+QUOTE_MIN_FIELDS = 8           # a real equity has 100+ quote fields; fewer than this means Yahoo answered badly
+REBUILD_PERIOD = "1y"          # price history asked for when the quote service is refused
+REBUILD_STALE_DAYS = 10        # a last close older than this means the symbol is not trading (delisted or suspended)
+REBUILD_PS_MIN = 0.05          # market cap / revenue outside this band means the price and the statements are
+REBUILD_PS_MAX = 200.0         # probably in different currencies (an ADR, for example), so price-based figures are left out
+YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyclical", "Consumer Defensive", "Industrials",
+                 "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
+
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.4 (phone layout, macro, context, capital-allocation, filings and company-search options)"
+APP_VERSION = "2.4.1 (phone layout, macro, context, capital-allocation, filings and company-search options)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -198,6 +217,35 @@ DISCLAIMER = (
 # ══════════════════════════════════════════════════════════════════════════════
 class DataError(Exception):
     """A usable data snapshot could not be built (bad ticker, empty response, ...)."""
+
+
+class QuoteRefused(DataError):
+    """Yahoo's quote service did not answer usefully for a symbol: it raised, or it sent back almost nothing. The
+    statements, the price history and Yahoo's search may still answer, so a snapshot can be rebuilt from them. `why` is
+    one plain line for the Technical details box, and `rate_limited` says whether Yahoo named rate limiting."""
+
+    def __init__(self, message, why="", rate_limited=False):
+        super().__init__(message)
+        self.why = why
+        self.rate_limited = rate_limited
+
+
+class PartsIncomplete(DataError):
+    """Raised by fetch_rebuild_parts when any piece was refused or missing, so that what did arrive is used now but is
+    never cached. `parts` holds it."""
+
+    def __init__(self, parts):
+        super().__init__("some of the data used to rebuild a snapshot did not arrive")
+        self.parts = parts
+
+
+class YahooUnavailable(DataError):
+    """Yahoo gave nothing usable for a symbol. The message is safe to show; `details` are short lines for the
+    Technical details box."""
+
+    def __init__(self, message, details=()):
+        super().__init__(message)
+        self.details = list(details)
 
 
 def num(x):
@@ -395,37 +443,180 @@ def share_trend(points):
     return rate, ""
 
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=64, show_spinner=False)
-def fetch_snapshot(ticker: str) -> dict:
-    """Pull info and the three annual statements from Yahoo. Raises (and so is not cached) on failure."""
-    tk = yf.Ticker(ticker)
-    info = tk.info
-    if not isinstance(info, dict) or not info:
-        raise DataError(f"Yahoo returned no data for '{ticker}'. Check the symbol and try again.")
-    price = first_num(info, "currentPrice", "regularMarketPrice", "previousClose")
-    if price is None and not (info.get("longName") or info.get("shortName")):
-        raise DataError(
-            f"No market data found for '{ticker}'. Check the symbol: Indian stocks need .NS (NSE) or .BO (BSE), "
-            "for example RELIANCE.NS."
-        )
-    if len(info) < 8:  # a real equity has 100+ fields; a handful means Yahoo answered badly (often rate limiting)
-        raise DataError(
-            f"Yahoo returned only partial data for '{ticker}' ({len(info)} fields), which often happens when it is "
-            "rate-limiting a shared server. Wait a minute and click Run audit again."
-        )
-    frames = {}
-    for key, attr in (("income", "financials"), ("balance", "balance_sheet"), ("cashflow", "cashflow")):
+STATEMENT_ATTRS = (("income", "financials"), ("balance", "balance_sheet"), ("cashflow", "cashflow"))
+
+
+def quote_answered(info):
+    """True when Yahoo's quote service really answered: more than a handful of fields, and a price or a name among them.
+    A refused request often comes back as a dict that holds a single empty field, which is just as truthy as a real one."""
+    return (isinstance(info, dict) and len(info) >= QUOTE_MIN_FIELDS
+            and (first_num(info, "currentPrice", "regularMarketPrice", "previousClose") is not None
+                 or bool(info.get("longName") or info.get("shortName"))))
+
+
+def statement_frames(tk):
+    """The three annual statements of a yfinance Ticker -> ({"income", "balance", "cashflow"} frames, error lines).
+    A statement Yahoo does not have, or refuses, is an empty frame, so it only lowers data coverage."""
+    frames, errors = {}, []
+    for key, attr in STATEMENT_ATTRS:
         try:
             df = getattr(tk, attr)
-        except Exception:  # statements are optional; missing ones just reduce data coverage
+        except Exception as exc:  # noqa: BLE001 - statements are optional
             df = None
+            errors.append(f"{attr}: {type(exc).__name__}")
         frames[key] = df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+    return frames, errors
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=64, show_spinner=False)
+def fetch_quote_snapshot(ticker: str) -> dict:
+    """Info and the three annual statements from Yahoo. Raises QuoteRefused (so nothing is cached) when Yahoo's quote
+    service raises or answers with almost nothing."""
+    tk = yf.Ticker(ticker)
+    try:
+        info = tk.info
+    except Exception as exc:  # noqa: BLE001 - yfinance raises when Yahoo rate-limits
+        why = f"{type(exc).__name__}: {_text(str(exc), 100)}"
+        limited = re.search(r"RateLimit|Too Many Requests|\b429\b", why) is not None
+        raise QuoteRefused(f"Yahoo's quote service raised an error for '{ticker}' ({why}).", why, limited) from None
+    if not quote_answered(info):
+        n = len(info) if isinstance(info, dict) else 0
+        why = f"the quote service sent back {n} field{'' if n == 1 else 's'} and no usable price or name"
+        raise QuoteRefused(f"Yahoo's quote service did not answer usefully for '{ticker}' ({why}).", why)
+    frames, _ = statement_frames(tk)
     return {
         "ticker": ticker,
         "info": dict(info),
         "fetched_at": datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC"),
         **frames,
     }
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=32, show_spinner=False)
+def fetch_rebuild_parts(ticker: str) -> dict:
+    """What can be had without Yahoo's quote service: the three annual statements, a year of daily closes, and the
+    symbol's name and sector from Yahoo's search service. Raises PartsIncomplete (which carries what did arrive, and so
+    caches nothing) when any piece was refused or missing."""
+    tk = yf.Ticker(ticker)
+    frames, errors = statement_frames(tk)
+    try:
+        closes = _yahoo_closes(ticker, REBUILD_PERIOD)
+    except Exception as exc:  # noqa: BLE001 - any failure leaves the price out
+        closes = []
+        errors.append(f"price history: {type(exc).__name__}")
+    try:
+        meta = fetch_quote_meta(ticker)
+    except Exception as exc:  # noqa: BLE001 - any failure leaves the sector out
+        meta = {}
+        errors.append(f"search: {type(exc).__name__}")
+    parts = {"frames": frames, "closes": closes, "meta": meta, "errors": errors,
+             "fetched_at": datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")}
+    if errors:
+        raise PartsIncomplete(parts)
+    return parts
+
+
+def rebuild_info(ticker, frames, closes, meta):
+    """Stand-in for the quote fields the screen reads, built from the statements, the price history and the search
+    answer -> (info dict, notes). Only fields that can be sourced are produced. Every other field stays missing, so its
+    pillar drops out and the remaining weights are rescaled, as for any company Yahoo lacks a figure for."""
+    info, notes = {}, []
+    for field, key in (("longName", "name"), ("sector", "sector"), ("industry", "industry")):
+        if meta.get(key):
+            info[field] = meta[key]
+    if info.get("sector"):
+        notes.append("Company name, sector and industry come from Yahoo's search service.")
+    else:
+        notes.append("Yahoo's search service gave no sector for this symbol.")
+    price = closes[-1][1] if closes else None
+    if price:
+        info["currentPrice"] = price
+        notes.append(f"The price is the last daily close ({closes[-1][0]}).")
+    inc, bal = frames["income"], frames["balance"]
+    ebitda = latest(inc, "EBITDA", "Normalized EBITDA")
+    if ebitda is not None:
+        info["ebitda"] = ebitda
+    debt = latest(bal, "Total Debt")                       # the venture lens reads these two from the quote fields only
+    if debt is not None:
+        info["totalDebt"] = debt
+    cash = latest(bal, "Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents")
+    if cash is not None:
+        info["totalCash"] = cash
+    shares_pts = stmt_series(bal, "Ordinary Shares Number", "Share Issued")
+    rev_pts = stmt_series(inc, "Total Revenue", "Operating Revenue")
+    shares = shares_pts[-1][1] if shares_pts else None
+    revenue = rev_pts[-1][1] if rev_pts else None
+    cap = price * shares if (price and shares and shares > 0) else None
+    if listing_scope(ticker) == "other":
+        notes.append("Market cap, P/E, P/B and FCF yield are left out: for a listing outside the US and India the "
+                     "price and the statements may be in different currencies.")
+    elif cap is None or not revenue or revenue <= 0:
+        notes.append("Market cap, P/E, P/B and FCF yield are left out: the share count or the revenue was missing.")
+    elif not REBUILD_PS_MIN <= cap / revenue <= REBUILD_PS_MAX:
+        notes.append("Market cap, P/E, P/B and FCF yield are left out: market cap against revenue looks implausible, "
+                     "which usually means the price and the statements are in different currencies (an ADR, for example).")
+    else:
+        info["marketCap"] = cap
+        notes.append("Market cap is the last close times the share count on the latest annual balance sheet.")
+        eps_pts = stmt_series(inc, "Diluted EPS", "Basic EPS")
+        if eps_pts:
+            info["trailingEps"] = eps_pts[-1][1]
+            notes.append("P/E and PEG use the latest annual earnings per share, not trailing twelve months.")
+        equity_pts = stmt_series(bal, "Stockholders Equity", "Common Stock Equity")
+        if equity_pts and equity_pts[-1][1] > 0:
+            info["priceToBook"] = cap / equity_pts[-1][1]
+    notes.append("Analyst consensus and insider ownership are not available in this mode, so those pillars are left out.")
+    return info, notes
+
+
+def lib_version(module):
+    """The version text of an imported library, or 'unknown'."""
+    return _text(getattr(module, "__version__", ""), 20) or "unknown"
+
+
+def yahoo_unavailable(ticker, refused, errors):
+    """The error for a symbol that nothing could be rebuilt for. Names the likely cause without claiming to know it."""
+    details = [f"Quote service: {refused.why or str(refused)}"] + list(errors)
+    details.append(f"yfinance {lib_version(yf)}, Streamlit {lib_version(st)}")
+    if refused.rate_limited or any("RateLimit" in line for line in errors):
+        message = ("Yahoo Finance is rate-limiting this server, which is common on shared cloud hosts. "
+                   "Wait a few minutes and tap Run audit again.")
+    else:
+        message = (f"Yahoo Finance returned nothing usable for '{ticker}'. Check the symbol: Indian stocks need .NS (NSE) "
+                   "or .BO (BSE), for example RELIANCE.NS. If the symbol is right, Yahoo is probably refusing requests "
+                   "from the shared server this app runs on, so wait a few minutes and tap Run audit again.")
+    return YahooUnavailable(message, details)
+
+
+def rebuild_snapshot(ticker, refused):
+    """The snapshot of a symbol whose quote Yahoo's quote service refused, rebuilt from what else Yahoo answers. It carries
+    a "reduced" note that the screen shows. It needs a recent price, so a delisted symbol is not rated on old figures."""
+    try:
+        parts = fetch_rebuild_parts(ticker)
+    except PartsIncomplete as partial:
+        parts = partial.parts
+    frames, meta, errors = parts["frames"], parts["meta"], parts["errors"]
+    closes = [(day, px) for day, px in parts["closes"] if px > 0]       # a zero or negative bar is not a price
+    if not closes:
+        raise yahoo_unavailable(ticker, refused, errors)
+    age = _days_between(closes[-1][0], datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    if age > REBUILD_STALE_DAYS:
+        raise YahooUnavailable(
+            f"The latest price Yahoo has for '{ticker}' is from {closes[-1][0]}, so the symbol looks delisted or "
+            "suspended. No result is issued.", [f"Quote service: {refused.why or str(refused)}"] + list(errors))
+    info, notes = rebuild_info(ticker, frames, closes, meta)
+    return {"ticker": ticker, "info": info, "fetched_at": parts["fetched_at"], **frames,
+            "reduced": {"why": refused.why or str(refused), "notes": notes, "errors": list(errors)}}
+
+
+def fetch_snapshot(ticker: str) -> dict:
+    """The data snapshot for one symbol. Yahoo's quote service normally answers, and the result is cached for an hour.
+    When it does not, the snapshot is rebuilt from the statements, the price history and the search service, and carries
+    a "reduced" note. A rebuilt snapshot is not cached as a whole, so the next run asks the quote service again."""
+    try:
+        return fetch_quote_snapshot(ticker)
+    except QuoteRefused as refused:
+        return rebuild_snapshot(ticker, refused)
 
 
 def extract_public_metrics(snap):
@@ -448,6 +639,7 @@ def extract_public_metrics(snap):
         "market_cap": pos(first_num(info, "marketCap")),
         "pb": first_num(info, "priceToBook"),
         "roe_latest": first_num(info, "returnOnEquity"),
+        "reduced": snap.get("reduced"),         # None normally; a dict when the quote service was refused (version 2.4.1)
     }
 
     # Income statement ---------------------------------------------------------
@@ -2426,7 +2618,8 @@ STYLE = """
 .stButton>button,.stDownloadButton>button,[data-testid="stFormSubmitButton"]>button{width:100%;min-height:3rem;border-radius:12px;font-weight:600}
 [data-testid="stElementContainer"]:has(.stButton),[data-testid="stElementContainer"]:has(.stDownloadButton),[data-testid="stElementContainer"]:has([data-testid="stFormSubmitButton"]),[data-testid="stElementContainer"]:has([data-testid="stButtonGroup"]){width:100%!important}
 [data-testid="stButtonGroup"]{width:100%}
-[data-testid="stButtonGroup"] button{flex:1 1 0;min-height:2.75rem;justify-content:center}
+[data-testid="stButtonGroup"] button{flex:1 1 auto;min-width:max-content;min-height:2.75rem;justify-content:center}
+.sa-end{height:4.5rem}
 [class*="st-key-lookup_pick_"] button{justify-content:flex-start;text-align:left;white-space:normal;height:auto;padding:.75rem 1rem}
 [data-testid="stForm"]{border:0!important;padding:0!important}
 [data-testid="stMetric"]{border:1px solid var(--sa-line);border-radius:12px;padding:10px 12px;background:var(--sa-fill)}
@@ -2652,8 +2845,8 @@ def raw_inputs_table(m):
         ("Total debt", fmt_big(m["total_debt"], fs)),
         ("Cash and short-term investments", fmt_big(m["cash"], fs)),
         ("Book equity (latest annual)", fmt_big(m["equity"], fs)),
-        ("Trailing EPS", fmt_price(m["eps_ttm"], s)),
-        ("Trailing P/E", fmt_x(m["pe_ttm"])),
+        ("EPS (latest annual, rebuilt)" if m.get("reduced") else "Trailing EPS", fmt_price(m["eps_ttm"], s)),
+        ("P/E (on the latest annual EPS)" if m.get("reduced") else "Trailing P/E", fmt_x(m["pe_ttm"])),
         (f"PEG ({m['peg_source']})", fmt_x(m["peg"], 2)),
         ("Revenue CAGR", "n/a" if m["rev_cagr"] is None else f"{fmt_pct(m['rev_cagr'])} over {m['rev_years']} years"),
         ("Net income CAGR", "n/a" if m["ni_cagr"] is None else f"{fmt_pct(m['ni_cagr'])} over {m['ni_years']} years"),
@@ -3153,6 +3346,31 @@ def render_excluded(m, why):
                 "(Screen tab) and tap Run audit again.")
 
 
+def show_reduced(reduced):
+    """The notice for reduced-data mode: Yahoo's quote service refused, so the figures were rebuilt from other services."""
+    say("warning", "**Reduced-data mode.** Yahoo's quote service is not answering for this symbol, so the figures were "
+                   "rebuilt from the annual statements and the price history. This is a rougher screen than usual: some "
+                   "figures are annual rather than trailing twelve months, and analyst and insider data are missing. "
+                   "Tap Run audit again later for the full version.")
+    with st.expander("What was rebuilt, and why"):
+        st.markdown("\n".join(f"- {md_plain(n)}" for n in reduced.get("notes") or []))
+        st.caption(f"Why: {md_plain(reduced.get('why') or 'not recorded')}")
+        if reduced.get("errors"):
+            st.caption(f"Also refused or missing: {md_plain('; '.join(reduced['errors']))}")
+
+
+def render_unverified(m):
+    """Reduced-data mode with no sector: the check that keeps banks, insurers and real-estate companies out cannot run."""
+    s = m["sym"]
+    show_html(f'<div class="sa-card">{head_html(m["name"], m["ticker"])}</div>')
+    say("warning", "**The sector could not be confirmed.** Yahoo's quote service is not answering, and its search service "
+                   "gave no sector either. The screen keeps banks, insurers and real-estate companies out because its "
+                   "rubric does not fit them, and it cannot check that without the sector. Try again in a few minutes. "
+                   "To run it anyway (results will be unreliable if the company is a lender or a REIT), turn on the Run "
+                   "anyway box under Settings (Screen tab) and tap Run audit again.")
+    show_html(tiles_html([tile_html("Price", fmt_price(m["price"], s)), tile_html("Data fetched", m["fetched_at"] or "n/a")]))
+
+
 def render_public(m, cfg):
     s = m["sym"]
     pillars = build_public_pillars(m)
@@ -3175,8 +3393,12 @@ def render_public(m, cfg):
         stress = None
 
     meta = " · ".join(x for x in (m["ticker"], m["sector"], m["industry"]) if x and x != "Unknown")
+    foot = (f"Rebuilt without Yahoo's quote service, data fetched {m['fetched_at']}." if m.get("reduced")
+            else f"Yahoo Finance data fetched {m['fetched_at']}.")
     show_html(hero_html(m["name"], meta, (fmt_price(m["price"], s), f"Market cap {fmt_big(m['market_cap'], s)}"),
-                        kind, label, score, reason, f"Yahoo Finance data fetched {m['fetched_at']}."))
+                        kind, label, score, reason, foot))
+    if m.get("reduced"):
+        show_reduced(m["reduced"])
     rule = sector_rule(m["sector"], m["industry"])
     if rule:
         extra = " You chose to run it anyway, so treat the result as unreliable." if rule[0] == "exclude" else ""
@@ -3202,7 +3424,8 @@ def render_public(m, cfg):
     tabs = st.tabs(tab_names + ["Inputs"])
     t1, t2, t3, t4 = tabs[0], tabs[1], tabs[2], tabs[-1]
     with t1:
-        show_scorecard(pillars, f"{m['ticker']}_scorecard.csv", "Pillar scores (1 = poor, 5 = excellent)")
+        show_scorecard(pillars, f"{m['ticker']}_scorecard{'_reduced' if m.get('reduced') else ''}.csv",
+                       "Pillar scores (1 = poor, 5 = excellent)")
     with t2:
         show_forward(m, fwd, fwd_msg, fcfg, rates, fixed)
     with t3:
@@ -3448,10 +3671,9 @@ def _search_kwargs(cls):
     return {k: v for k, v in wanted.items() if k in params}
 
 
-@st.cache_data(ttl=SEARCH_TTL, max_entries=64, show_spinner=False)
-def search_companies(query: str) -> list:
-    """Yahoo's search for a company name or ticker -> candidate dicts, closest first. Raises SearchError when Yahoo
-    cannot be asked or answers with something unusable, so a failure is never cached."""
+def _search_quotes(query):
+    """The raw quotes of Yahoo's search for some text. Raises SearchError when Yahoo cannot be asked or answers with
+    something unusable."""
     cls = getattr(yf, "Search", None)
     if cls is None:
         raise SearchError("This version of yfinance has no company search (it needs 0.2.54 or newer).")
@@ -3465,13 +3687,42 @@ def search_companies(query: str) -> list:
         raise SearchError(f"Yahoo's company search did not answer ({type(exc).__name__}).") from None
     if not isinstance(quotes, (list, tuple)):
         raise SearchError("Yahoo's company search answered in a form this app does not understand.")
+    return quotes
+
+
+@st.cache_data(ttl=SEARCH_TTL, max_entries=64, show_spinner=False)
+def search_companies(query: str) -> list:
+    """Yahoo's search for a company name or ticker -> candidate dicts, closest first. Raises SearchError when Yahoo
+    cannot be asked or answers with something unusable, so a failure is never cached."""
     out, seen = [], set()
-    for quote in quotes:
+    for quote in _search_quotes(query):
         cand = candidate_from_quote(quote)
         if cand and cand["symbol"] not in seen:
             seen.add(cand["symbol"])
             out.append(cand)
     return out
+
+
+def canonical_sector(text):
+    """Yahoo's own spelling of a sector name for text that differs from it only in capital letters, hyphens, underscores or
+    spacing, else ''. A sector this does not recognise counts as missing, so the bank and real-estate check never works from
+    a name it could not read."""
+    key = " ".join(re.sub(r"[_\-]+", " ", str(text)).split()).casefold()
+    return next((name for name in YAHOO_SECTORS if name.casefold() == key), "")
+
+
+@st.cache_data(ttl=SEARCH_TTL, max_entries=64, show_spinner=False)
+def fetch_quote_meta(symbol: str) -> dict:
+    """Name, sector and industry of one symbol from Yahoo's search service, which is a different service from the quote
+    one and can still answer when that one refuses. Raises SearchError when the search does not list the symbol, so a
+    miss is never cached."""
+    want = str(symbol).strip().upper()
+    for quote in _search_quotes(want):
+        if isinstance(quote, dict) and str(quote.get("symbol") or "").strip().upper() == want:
+            return {"name": _text(quote.get("longname")) or _text(quote.get("shortname")),
+                    "sector": canonical_sector(_text(quote.get("sector"), 40)) or canonical_sector(_text(quote.get("sectorDisp"), 40)),
+                    "industry": _text(quote.get("industry"), 40) or _text(quote.get("industryDisp"), 40)}
+    raise SearchError(f"Yahoo's search does not list {want}.")
 
 
 def _run(symbol, note=None):
@@ -3658,8 +3909,12 @@ def pick_mode():
     modes = list(MODE_LABELS)
     ss.setdefault(MODE_KEY, MODE_PUBLIC)
     if hasattr(st, "segmented_control"):
-        picked = st.segmented_control("Evaluation mode", modes, format_func=MODE_LABELS.get, key=MODE_KEY,
-                                      on_change=restore_mode, label_visibility="collapsed")
+        options = dict(format_func=MODE_LABELS.get, key=MODE_KEY, on_change=restore_mode, label_visibility="collapsed")
+        try:
+            # Full width, so that all three labels fit (by default the control is only as wide as its content)
+            picked = st.segmented_control("Evaluation mode", modes, width="stretch", **options)
+        except Exception:       # noqa: BLE001 - a Streamlit whose segmented control has no width option, or not this value
+            picked = st.segmented_control("Evaluation mode", modes, **options)
     else:
         picked = st.radio("Evaluation mode", modes, format_func=MODE_LABELS.get, key=MODE_KEY, horizontal=True,
                           label_visibility="collapsed")
@@ -3823,6 +4078,9 @@ def run_public(cfg):
     if rule and rule[0] == "exclude" and not cfg["allow_excluded"]:
         render_excluded(m, rule[1])
         return
+    if m.get("reduced") and m["sector"] == "Unknown" and not cfg["allow_excluded"]:
+        render_unverified(m)       # without a sector the bank / insurer / REIT rule cannot run, so no rating is issued
+        return
     if m["ni_ttm"] is not None and m["ni_ttm"] <= 0:
         growth = coalesce(m["rev_growth_yoy"], m["rev_cagr"])
         choice = cfg["loss_handling"]
@@ -3838,6 +4096,8 @@ def run_public(cfg):
             say("warning", f"**Routed to the venture lens.** {m['name']} has negative trailing net income and {why}, "
                            "so profit-based metrics do not apply. Switch to the Pre-profit mode at the top to add NRR, "
                            "TAM or change the projection assumptions.")
+            if m.get("reduced"):
+                show_reduced(m["reduced"])
             render_venture(venture_inputs_from_snapshot(snap), DEFAULT_FADE, DEFAULT_COST_RATIO)
             return
         if choice == LOSS_SCREEN:
@@ -3853,6 +4113,8 @@ def run_public(cfg):
 def run_venture(cfg):
     if cfg["source"] == SRC_TICKER:
         snap = load(cfg["ticker"])
+        if snap.get("reduced"):
+            show_reduced(snap["reduced"])
         vi = venture_inputs_from_snapshot(
             snap,
             nrr=cfg["nrr"] / 100 if cfg["nrr"] else None,
@@ -3902,6 +4164,10 @@ def main():
                 run_macro(active)
             else:
                 run_venture(active)
+        except YahooUnavailable as exc:
+            say("error", str(exc))
+            with st.expander("Technical details"):
+                st.markdown("\n".join(f"- {md_plain(line)}" for line in exc.details) or "Nothing more was recorded.")
         except DataError as exc:
             say("error", str(exc))
         except Exception as exc:  # noqa: BLE001 - show any data or network problem instead of a blank page
@@ -3950,10 +4216,18 @@ def main():
             "if the search cannot be reached your text is used as a ticker. Finding the company never changes a "
             "score, a label or a gate.\n"
             "- **Data:** Yahoo Finance via yfinance is unofficial and can be incomplete or delayed. "
-            "Compare the *Inputs* tab with the company's filings."
+            "Compare the *Inputs* tab with the company's filings.\n"
+            "- **Reduced-data mode:** Yahoo sometimes refuses its quote service to shared cloud servers such as the one "
+            "this app runs on. The app then rebuilds a rougher snapshot from the annual statements, the daily price "
+            "history and Yahoo's search service, and says so in a yellow notice. The price is the last daily close, "
+            "the market cap uses the latest annual share count, P/E uses annual earnings per share, and the analyst and "
+            "insider pillars are left out. A symbol whose sector cannot be confirmed is not rated unless you turn on the "
+            f"Run anyway box, and a last price more than {REBUILD_STALE_DAYS} days old is treated as a delisted symbol."
         )
     st.caption(DISCLAIMER)
-    st.caption(f"App version {APP_VERSION}. On an iPhone, tap Share in Safari and then Add to Home Screen to open it like an app.")
+    st.caption(f"App version {APP_VERSION}. Running Streamlit {lib_version(st)} and yfinance {lib_version(yf)}. "
+               "On an iPhone, tap Share in Safari and then Add to Home Screen to open it like an app.")
+    show_html('<div class="sa-end"></div>')       # room below the last line, so the host's floating badges do not cover it
 
 
 if __name__ == "__main__":
