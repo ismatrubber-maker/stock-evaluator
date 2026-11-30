@@ -70,6 +70,9 @@ Version 2.6 adds a Filing notes strip at the top of a US result. Display only: n
                      what was filed and does not say whether an event is good or bad. It does not read the commitments
                      and guarantees that sit in the notes of a 10-K or 10-Q.
 
+Version 2.6.1 only moves the box for that contact email: it was the last box of the Context tab inside Settings, which was
+easy to miss on a phone, and is now the first thing inside Settings. Nothing else changes.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -132,7 +135,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.6 (filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.6.1 (SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -3610,7 +3613,7 @@ FILINGS_MESSAGES = {
     "not_us": "SEC filings cover US-registered companies. This app does not fetch exchange announcements for Indian or "
               "other non-US stocks, so for those read the company's own announcements on its investor-relations page "
               "and in the exchange's announcements section.",
-    "needs_contact": "To list this company's filings, type a contact email under Settings (Context tab) "
+    "needs_contact": "To list this company's filings, type a contact email in the first box under Settings "
                      "and tap Run audit again. The SEC asks every automated request to carry one. It is sent "
                      "to the SEC only, and kept only for this session.",
     "bad_contact": "The contact email under Settings does not look like an email address, so nothing was sent to the SEC.",
@@ -3728,14 +3731,15 @@ NOTES_FOOT = (
 NOTES_STATUS = {
     "not_us": "Filing notes cover US-registered companies only. For this stock, read the company's own announcements on "
               "its investor-relations page and in the exchange's announcements section.",
-    "needs_contact": "Filing notes are off until the SEC has a contact email: type one under Settings (Context tab) or set "
-                     "SEC_CONTACT in the app's secrets, then tap Run audit again. They point at restatement notices, "
+    "needs_contact": "Filing notes are off until the SEC has a contact email: type one in the first box under Settings (just "
+                     "below Run audit) or set SEC_CONTACT in the app's secrets, then tap Run audit again. They point at "
+                     "restatement notices, "
                      "auditor changes, impairments, listing notices, defaults and recent officer or director changes in a "
                      "US company's SEC filings. To hide this line, untick Include recent SEC filings under Settings "
                      "(Context tab).",
     "needs_contact_secret": "Filing notes are off in this mode because it has no box for the SEC contact email. Set "
                             "SEC_CONTACT in the app's secrets, or run the company on the Stocks screen, where the email can "
-                            "be typed under Settings (Context tab).",
+                            "be typed in the first box under Settings.",
     "bad_contact": "Filing notes: the contact email does not look like an email address, so nothing was sent to the SEC.",
     "not_found": "Filing notes: the SEC's company list has no entry for {ticker}. It may not be registered with the SEC, "
                  "or Yahoo may use a different symbol.",
@@ -4470,6 +4474,12 @@ def controls():
         cfg["ticker"] = cfg["query"].upper()
         # Settings sit outside the form, because the per-ticker widgets below take their keys from the typed text.
         with st.expander("Settings"):
+            cfg["sec_contact"] = st.text_input(
+                "Contact email for the SEC (needed for filings)", value="", max_chars=100, key="sec_contact",
+                help="The SEC asks every automated request to carry a contact email. It is sent to the SEC with each "
+                     "request and nowhere else, and is kept only for your current session. It turns on the Filing notes "
+                     "strip and the filings list for US companies. You can also set SEC_CONTACT in the app's secrets, "
+                     "which keeps it for good.").strip()
             t_screen, t_value, t_macro, t_context = st.tabs(["Screen", "Valuation", "Macro", "Context"])
             with t_screen:
                 cfg["loss_handling"] = st.selectbox(
@@ -4505,7 +4515,8 @@ def controls():
                 st.caption("Optional. Off by default. Adds a tab with the stock's sector against the market, trend health, how "
                            "the sector held up in past sell-offs, an all-sector leaderboard, headlines and a research "
                            "checklist. Information only: the rating never changes. The Filing notes strip near the top "
-                           "of a US result is separate from this tab: it follows the SEC filings box below.")
+                           "of a US result is separate from this tab: it follows the SEC filings box below and the contact email box at the "
+                           "top of Settings.")
                 cfg["show_context"] = st.checkbox(
                     "Show the sector & market context tab", value=False, key="show_ctx",
                     help="Fetches price history for the stock, its sector and the market from Yahoo Finance when you tap Run audit.")
@@ -4534,12 +4545,7 @@ def controls():
                          "changes and so on) from SEC EDGAR in the Context tab, and puts a short Filing notes strip near the "
                          "top of a US result when the filings include a restatement notice, an auditor change, an impairment, "
                          "a listing notice, a default or a recent officer or director change. The strip does not need the "
-                         "Context tab. Nothing is fetched until you give a contact email below.")
-                cfg["sec_contact"] = st.text_input(
-                    "Contact email for the SEC (needed for filings)", value="", max_chars=100, key="sec_contact",
-                    help="The SEC asks every automated request to carry a contact email. It is sent to the SEC with each "
-                         "request and nowhere else, and is kept only for your current session. You can also set SEC_CONTACT "
-                         "in the app's secrets.").strip()
+                         "Context tab. Nothing is fetched until you give a contact email in the box at the top of Settings.")
     elif mode == MODE_MACRO:
         with st.expander("Assumptions and typed-in figures", expanded=True):
             st.caption("US data loads automatically. For India, type the bond yield, policy rate and inflation in below.")
