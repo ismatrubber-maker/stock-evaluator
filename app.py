@@ -56,6 +56,12 @@ Version 2.4.1 keeps the app working when Yahoo's quote service refuses a shared 
   * Layout         - the mode buttons fill the width (Pre-profit was cut off), and the page ends with some space so
                      that the Streamlit badge does not cover the last line.
 
+Version 2.5 puts the valuation sliders next to the numbers they change. The scoring and the model are untouched:
+  * Live scenario panel - the six valuation sliders moved from Settings into the Valuation tab of the result. Three
+                     numbers (entry price, fair value, implied return) sit above them and change as soon as a
+                     slider is released, with no second tap on Run audit. They show what each number was at the
+                     default settings, and a grey note says when a slider cannot move this particular stock.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -118,7 +124,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.4.1 (phone layout, macro, context, capital-allocation, filings and company-search options)"
+APP_VERSION = "2.5 (live valuation sliders beside the numbers; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2214,6 +2220,211 @@ def rate_sensitivity(m, fcfg, rates, steps=(-0.02, -0.01, 0.0, 0.01, 0.02)):
     return out
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 5c. LIVE SCENARIO PANEL  (version 2.5: the same model, with its six sliders next to the numbers they move)
+# ══════════════════════════════════════════════════════════════════════════════
+# The sliders keep their values in st.session_state under the keys below, in the units the slider shows (whole percents
+# for the three rates, plain numbers for the other two). valuation_values() turns them into what forward_model reads,
+# so the numbers can be worked out before the sliders are drawn and are right in the same run that a slider was moved.
+VAL_UI_DEFAULTS = {"val_mos": 20, "val_req": 10, "val_basis": next(iter(GROWTH_BASES)), "val_gmax": 20, "val_peg": 1.5,
+                   "val_pe": 30}
+VAL_RANGES = {"val_mos": (5, 50), "val_req": (8, 20), "val_gmax": (5, 40), "val_peg": (0.8, 2.5), "val_pe": (12, 45)}
+VAL_BASIS_LAST = "val_basis_last"      # the last growth basis chosen: a segmented control can be tapped off
+NOTCH = {"max_growth": 0.01, "target_peg": 0.1, "max_pe": 1.0}     # one step of each growth-story slider
+BASIS_HINTS = {
+    "Conservative": "the lower of profit growth and sales growth",
+    "Balanced": "the average of profit growth and sales growth",
+    "Optimistic": "the higher of profit growth and sales growth",
+}
+
+
+def ui_to_model(ui):
+    """Slider readings -> the settings forward_model reads. Whole percents become fractions. Anything missing,
+    non-numeric or outside its slider's range falls back to the default or to the nearest end of the range."""
+    def num(key):
+        lo, hi = VAL_RANGES[key]
+        try:
+            v = float(ui.get(key, VAL_UI_DEFAULTS[key]))
+        except (TypeError, ValueError):
+            v = float(VAL_UI_DEFAULTS[key])
+        if not math.isfinite(v):
+            v = float(VAL_UI_DEFAULTS[key])
+        return min(max(v, lo), hi)
+
+    def known(name):
+        return isinstance(name, str) and name in GROWTH_BASES
+
+    basis = ui.get("val_basis")
+    if not known(basis):
+        basis = ui.get(VAL_BASIS_LAST)
+    if not known(basis):
+        basis = VAL_UI_DEFAULTS["val_basis"]
+    return {"mos": num("val_mos") / 100, "req_return": num("val_req") / 100, "growth_basis": basis,
+            "max_growth": num("val_gmax") / 100, "target_peg": round(num("val_peg"), 1),
+            "max_pe": float(round(num("val_pe")))}
+
+
+VAL_DEFAULTS = ui_to_model({})          # 0.20, 0.10, Conservative, 0.20, 1.5, 30.0: what the app has always started with
+
+
+def seed_valuation():
+    """Give every valuation slider its default before it is first drawn."""
+    for key, default in VAL_UI_DEFAULTS.items():
+        st.session_state.setdefault(key, default)
+
+
+def valuation_values():
+    """The six valuation settings the sliders hold right now, as the model reads them."""
+    ss = st.session_state
+    return ui_to_model({k: ss.get(k) for k in (*VAL_UI_DEFAULTS, VAL_BASIS_LAST)})
+
+
+def reset_valuation():
+    """Callback for the Reset button: every valuation slider back to its default."""
+    for key, default in VAL_UI_DEFAULTS.items():
+        st.session_state[key] = default
+
+
+def restore_basis():
+    """Callback for the growth-basis switch. Tapping the chosen segment again clears it, so the last choice is put back."""
+    ss = st.session_state
+    if not (isinstance(ss.get("val_basis"), str) and ss.get("val_basis") in GROWTH_BASES):
+        ss["val_basis"] = ss.get(VAL_BASIS_LAST, VAL_UI_DEFAULTS["val_basis"])
+
+
+def at_defaults(cfg):
+    """True while all six valuation settings in cfg are the defaults."""
+    return all(cfg.get(k) == v for k, v in VAL_DEFAULTS.items())
+
+
+def default_scenario(m, fcfg, rates=None):
+    """The model at the default slider settings, for the 'was' figures. A required return that a rate link has set stays
+    as the link set it, because the slider is not what drives it then."""
+    base = {**fcfg, **VAL_DEFAULTS}
+    if rates and rates.get("r_linked"):
+        base["req_return"] = fcfg["req_return"]
+    return forward_model(m, base)[0]
+
+
+def same_numbers(a, b):
+    """True when two model results agree on fair value, entry price and implied return."""
+    return all(abs(a[k] - b[k]) <= 1e-9 * max(1.0, abs(a[k])) for k in ("fair", "entry", "implied"))
+
+
+def exit_pe_driver(m, fwd, cfg):
+    """Which input sets the exit P/E: 'today' (the stock's own P/E is already the lowest, so the multiple cannot rise),
+    'cap' (the maximum exit P/E), 'floor' (the lowest P/E the PEG rule may give) or 'peg' (target PEG x growth)."""
+    peg_pe = cfg["target_peg"] * fwd["g"] * 100
+    if m.get("pe_ttm") and m["pe_ttm"] <= fwd["pe_peg"]:
+        return "today"
+    if cfg["max_pe"] <= max(fwd["min_pe"], peg_pe):
+        return "cap"
+    if fwd["min_pe"] >= peg_pe:
+        return "floor"
+    return "peg"
+
+
+def growth_limits(m, fcfg, fwd):
+    """One line for each growth-story slider -> {key: (limiting, text)}. A slider is 'limiting' when one more notch of it
+    would change this stock's fair value, entry price or implied return; otherwise moving it up does nothing."""
+    t = m.get("ticker") or "this stock"
+    limiting = {}
+    for key, notch in NOTCH.items():
+        up = forward_model(m, {**fcfg, key: fcfg[key] + notch})[0]
+        limiting[key] = up is not None and not same_numbers(fwd, up)
+    drv, pe_ttm, mult, floor = exit_pe_driver(m, fwd, fcfg), m.get("pe_ttm"), fwd["mult"], fwd["min_pe"]
+    text = {}
+    if limiting["max_growth"]:
+        text["max_growth"] = f"Limiting {t}: its {fwd['g_raw'] * 100:.1f}% growth is cut to this cap"
+    elif fwd["g_raw"] < 0:
+        text["max_growth"] = f"Not limiting {t}: its growth is below zero, so the model uses 0%"
+    else:
+        text["max_growth"] = f"Not limiting {t}: it grows {fwd['g_raw'] * 100:.1f}%, within this cap"
+    if limiting["target_peg"]:
+        text["target_peg"] = (f"Limiting {t}: sets its exit P/E at {mult:.1f}x" if drv == "peg" else
+                              f"Limiting {t}: its exit P/E is held at the {floor:.0f}x floor, and a higher PEG would lift it")
+    elif drv == "today":
+        text["target_peg"] = f"Not limiting {t}: its P/E can't rise above {pe_ttm:.1f}x"
+    elif drv == "cap":
+        text["target_peg"] = f"Not limiting {t}: the {fcfg['max_pe']:.0f}x cap on the exit P/E comes first"
+    elif drv == "floor":
+        if fwd["g"] <= 0:
+            text["target_peg"] = f"Not limiting {t}: its growth is 0%, so its exit P/E sits on the {floor:.0f}x floor"
+        else:
+            lift = (math.floor(floor / (fwd["g"] * 100) * 10) + 1) / 10      # the lowest PEG, in steps of 0.1, that clears the floor
+            text["target_peg"] = (f"Not limiting {t}: its exit P/E sits on the {floor:.0f}x floor (a PEG of {lift:.1f} or more would lift it)"
+                                  if lift <= VAL_RANGES["val_peg"][1] + 1e-9 else
+                                  f"Not limiting {t}: its exit P/E sits on the {floor:.0f}x floor, and no PEG on the slider would lift it")
+    else:
+        text["target_peg"] = f"Not limiting {t}: a higher PEG changes nothing here"
+    if limiting["max_pe"]:
+        text["max_pe"] = f"Limiting {t}: caps its exit P/E at {fcfg['max_pe']:.0f}x"
+    elif drv == "today":
+        text["max_pe"] = f"Not limiting {t}: its P/E ({pe_ttm:.1f}x) is below this"
+    elif drv == "peg":
+        text["max_pe"] = f"Not limiting {t}: its PEG sets the exit P/E at {mult:.1f}x, below this"
+    elif drv == "floor":
+        text["max_pe"] = f"Not limiting {t}: the {floor:.0f}x floor sets its exit P/E, below this"
+    else:
+        text["max_pe"] = f"Not limiting {t}: a higher cap changes nothing here"
+    return {k: (limiting[k], text[k]) for k in NOTCH}
+
+
+def basis_note(m, fcfg):
+    """A line when the three growth bases give this stock the same numbers (so the switch cannot matter), else None."""
+    results = [forward_model(m, {**fcfg, "growth_basis": name})[0] for name in GROWTH_BASES]
+    if any(r is None for r in results):
+        return None
+    if all(same_numbers(results[0], r) for r in results[1:]):
+        return f"No effect on {m.get('ticker') or 'this stock'}: all three choices give the same growth"
+    return None
+
+
+def scenario_view(m, fwd, base, at_default):
+    """The words of the pinned strip. 'base' is the model at the default settings. Each tile says what its number was
+    there, or 'no change' when the sliders did not move it."""
+    s = m["sym"]
+
+    def sub(live, was, fmt):
+        if at_default:
+            return "at default"
+        if was is None:
+            return ""
+        return "no change" if fmt(live) == fmt(was) else f"was {fmt(was)}"
+
+    price, ret = (lambda v: fmt_price(v, s)), (lambda v: f"{v * 100:+.1f}%")
+    gap = (m["price"] / fwd["entry"] - 1) * 100
+    where = ("at the model entry price" if abs(gap) < 0.05
+             else f"{abs(gap):.1f}% {'above' if gap > 0 else 'below'} the model entry price")
+    who = m.get("ticker") or m.get("name") or "The stock"
+    return {
+        "tiles": [("Entry price", price(fwd["entry"]), "", sub(fwd["entry"], base and base["entry"], price)),
+                  ("Fair value", price(fwd["fair"]), "", sub(fwd["fair"], base and base["fair"], price)),
+                  ("Implied return", ret(fwd["implied"]), "/yr", sub(fwd["implied"], base and base["implied"], ret))],
+        "who": f"{who} at {price(m['price'])} is", "where": where,
+        "need": f"Model return {ret(fwd['implied'])} a year vs {fmt_rate(fwd['req_return'])} required",
+    }
+
+
+def scenario_html(view):
+    """The pinned strip as one HTML block: three number tiles, where the price stands against the entry price, and the
+    model's return against the one required."""
+    tiles = "".join(
+        f'<div class="sa-tile{" sa-xlong" if len(value) >= 10 else " sa-long" if len(value) >= 9 else ""}">'
+        f'<div class="sa-tl">{h(label)}</div><div class="sa-tv">{h(value)}'
+        + (f"<small>{h(unit)}</small>" if unit else "") + "</div>"
+        + (f'<div class="sa-ts">{h(sub)}</div>' if sub else "") + "</div>"
+        for label, value, unit, sub in view["tiles"])
+    return (f'<div class="sa-live"><div class="sa-tiles sa-three">{tiles}</div>'
+            f'<div class="sa-lst">{h(view["who"])} <b>{h(view["where"])}</b></div>'
+            f'<div class="sa-lst2">{h(view["need"])}</div></div>')
+
+
+def chip_html(text, limiting=False):
+    """A small grey note under a slider. It turns teal when the slider is what is limiting this stock."""
+    return f'<div class="sa-chip{" sa-on" if limiting else ""}">{h(text)}</div>'
+
+
 def stress_inputs(snap, m):
     """Extra figures the stress tests need from the annual statements. Missing -> None, never a default."""
     inc, bal, cf = snap["income"], snap["balance"], snap["cashflow"]
@@ -2629,6 +2840,22 @@ STYLE = """
 input,textarea,select{font-size:16px!important}
 html{-webkit-text-size-adjust:100%}
 button,summary,[role="tab"]{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.sa-tiles.sa-three{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:0 0 .4rem}
+.sa-tiles.sa-three .sa-tile:last-child:nth-child(odd){grid-column:auto}
+.sa-live .sa-tile{padding:8px 9px}
+.sa-live .sa-tl{font-size:.72rem}
+.sa-live .sa-tv{font-size:1.12rem;line-height:1.35rem}
+.sa-live .sa-tv small{font-size:.7rem;font-weight:500;opacity:.66;margin-left:.12rem}
+.sa-live .sa-tile.sa-long .sa-tv{font-size:.95rem}
+.sa-live .sa-tile.sa-xlong .sa-tv{font-size:.82rem}
+.sa-live .sa-ts{font-size:.72rem}
+.sa-lst{font-size:.86rem;line-height:1.3}
+.sa-lst2{font-size:.78rem;line-height:1.3;opacity:.72;margin-top:.1rem}
+.sa-chip{display:inline-block;max-width:100%;font-size:.76rem;line-height:1.3;padding:.2rem .65rem;border-radius:999px;border:1px solid var(--sa-line);background:var(--sa-fill);opacity:.85;margin:-.45rem 0 0;overflow-wrap:anywhere}
+.sa-chip.sa-on{border-color:#14a392;background:rgba(20,163,146,.14);opacity:1}
+[data-testid="stElementContainer"]:has(.sa-live){position:sticky;top:3.4rem;z-index:60;padding:6px 0 4px;background:var(--background-color,rgba(127,127,127,.05));-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+@media (prefers-color-scheme:dark){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#0e1117)}}
+@media (prefers-color-scheme:light){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#fff)}}
 @media (max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]){flex-wrap:wrap!important;gap:.5rem!important}[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"],[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="column"]{min-width:calc(50% - .5rem)!important;flex:1 1 calc(50% - .5rem)!important}}
 """
 
@@ -2859,6 +3086,72 @@ def raw_inputs_table(m):
     return pd.DataFrame(items, columns=["Input", "Value"])
 
 
+def pick_basis():
+    """The growth-basis switch: a segmented control where Streamlit has one (a horizontal radio on older versions), so
+    one tap changes it. Tapping the chosen segment again clears a segmented control; the last choice is put back."""
+    ss = st.session_state
+    names = list(GROWTH_BASES)
+    hint = "How the growth rate is taken from the company's profit and sales history."
+    if hasattr(st, "segmented_control"):
+        options = dict(format_func=lambda name: name.split(":")[0], key="val_basis", on_change=restore_basis, help=hint)
+        try:
+            picked = st.segmented_control("Growth basis", names, width="stretch", **options)
+        except Exception:       # noqa: BLE001 - a Streamlit whose segmented control has no width option
+            picked = st.segmented_control("Growth basis", names, **options)
+    else:
+        picked = st.radio("Growth basis", names, format_func=lambda name: name.split(":")[0], key="val_basis",
+                          horizontal=True, help=hint)
+    basis = picked if isinstance(picked, str) and picked in GROWTH_BASES else ss.get(VAL_BASIS_LAST, names[0])
+    ss[VAL_BASIS_LAST] = basis
+    return basis
+
+
+def show_chip(text, limiting=False):
+    show_html(chip_html(text, limiting))
+
+
+def show_scenario(m, fwd, fcfg, rates=None):
+    """The live panel at the top of the Valuation tab: three numbers that stay in view, then the six sliders that move
+    them. The numbers are worked out from the same settings the sliders hold, so they change in the very run that a
+    slider is released. Nothing here is a new assumption: it is the model that was always on this tab."""
+    seed_valuation()        # a no-op when main() has already done it
+    rates = rates or default_rates(fcfg)
+    t = m.get("ticker") or "this stock"
+    held = {k: fcfg[k] for k in VAL_DEFAULTS}
+    if rates["r_linked"]:       # a linked required return is not what the slider says, so ask the slider itself
+        held["req_return"] = valuation_values()["req_return"]
+    at_default = at_defaults(held)
+    show_html(scenario_html(scenario_view(m, fwd, default_scenario(m, fcfg, rates), at_default)))
+    st.caption("Move a slider and the three numbers above change when you let go. There is nothing to run again.")
+    st.slider("Margin of safety", 5, 50, step=5, key="val_mos", format="%d%%",
+              help="How far below fair value the entry price sits. Higher = a lower entry price. It never changes fair "
+                   "value or the implied return.")
+    st.slider("Required annual return", 8, 20, step=1, key="val_req", format="%d%%",
+              help="What you want to earn each year. Higher = a lower fair value. It never changes the implied return.")
+    if rates["r_linked"]:
+        show_chip(f"Not used right now: the required return is tied to the 10-year yield ({fmt_rate(rates['req_return'])})")
+    pick_basis()
+    basis = fcfg["growth_basis"]
+    grown = (f"{fwd['g'] * 100:.1f}% growth used for {t}" if abs(fwd["g"] - fwd["g_raw"]) < 1e-12 else
+             f"{fwd['g'] * 100:.1f}% growth used for {t} ({fwd['g_raw'] * 100:.1f}% before the 0% floor)" if fwd["g_raw"] < 0 else
+             f"{fwd['g'] * 100:.1f}% growth used for {t} ({fwd['g_raw'] * 100:.1f}% before the cap)")
+    st.caption(esc(f"{grown}. {basis.split(':')[0]} = {BASIS_HINTS.get(basis.split(':')[0], 'see the methodology')}."))
+    note = basis_note(m, fcfg)
+    if note:
+        show_chip(note)
+    limits = growth_limits(m, fcfg, fwd)
+    st.slider("Maximum growth assumed", 5, 40, step=1, key="val_gmax", format="%d%%",
+              help="Growth is held at or below this, however fast the company has grown.")
+    show_chip(limits["max_growth"][1], limits["max_growth"][0])
+    st.slider("Target PEG for the exit multiple", 0.8, 2.5, step=0.1, key="val_peg", format="%.1f",
+              help="Sets the exit P/E as this number x growth. The exit P/E never goes above today's P/E.")
+    show_chip(limits["target_peg"][1], limits["target_peg"][0])
+    st.slider("Maximum exit P/E", 12, 45, step=1, key="val_pe", format="%dx",
+              help="The exit P/E never goes above this.")
+    show_chip(limits["max_pe"][1], limits["max_pe"][0])
+    st.button("Reset to defaults", key="val_reset", on_click=reset_valuation, disabled=at_default)
+
+
 def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
     if fwd is None:
         say("info", msg)
@@ -2866,7 +3159,7 @@ def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
     s, fs = m["sym"], m["fin_sym"]
     floor = cfg.get("min_pe", MIN_PE)
     floor_txt = f"{floor:.0f}" if floor == MIN_PE else f"{floor:.1f}"
-    st.caption("Illustrative model, not a forecast. Every assumption is listed below and can be changed under Settings.")
+    st.caption("Illustrative model, not a forecast. Every assumption is listed below, and the sliders change them.")
     if rates is not None:  # a rate link that fell back to the fixed values is never silent
         for note in rates["notes"]:
             say("warning", note)
@@ -2877,13 +3170,11 @@ def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
             f"For comparison, the fixed assumptions ({fmt_rate(fixed['req_return'])} required return, {fixed['min_pe']:.0f}x floor) "
             f"would give a fair value of {fmt_price(fixed['fair'], s)} and a max entry price of {fmt_price(fixed['entry'], s)}."
         ))
-    show_html(tiles_html([
-        tile_html("Fair value today (model)", fmt_price(fwd["fair"], s)),
-        tile_html("Max entry price", fmt_price(fwd["entry"], s), "Fair value less the margin of safety"),
-        tile_html("Implied annual return at today's price", f"{fwd['implied'] * 100:+.1f}%",
-                  "Price return only (dividends excluded), if the year-2 target is reached"),
-        tile_html("Analyst consensus target", fmt_price(m["analyst_target"], s), "Shown for reference only; not used"),
-    ], four=True))
+    show_scenario(m, fwd, cfg, rates)
+    st.caption(esc(
+        f"Entry price = fair value less the margin of safety. Implied return is the price return only (dividends "
+        f"excluded), if the year-2 price is reached. Analyst consensus target, for reference only and never used: "
+        f"{fmt_price(m['analyst_target'], s)}."))
     df = pd.DataFrame({
         "Period": ["Today (TTM)", "Year 1", "Year 2"],
         "EPS": [fmt_price(x, s) for x in fwd["eps"]],
@@ -3372,6 +3663,7 @@ def render_unverified(m):
 
 
 def render_public(m, cfg):
+    cfg = {**VAL_DEFAULTS, **cfg}       # main() passes the live slider values; a caller that leaves them out gets the defaults
     s = m["sym"]
     pillars = build_public_pillars(m)
     score, coverage, groups = summarize(pillars)
@@ -3950,20 +4242,17 @@ def controls():
                     "Run anyway for banks, insurers and REITs", value=False,
                     help="The rubric does not fit these sectors. Results will be unreliable.")
             with t_value:
-                cfg["mos"] = st.slider("Margin of safety", 0.05, 0.50, 0.20, 0.05)
-                cfg["req_return"] = st.slider("Required annual return", 0.08, 0.20, 0.10, 0.01)
-                cfg["growth_basis"] = st.selectbox("Growth basis", list(GROWTH_BASES))
-                cfg["max_growth"] = st.slider("Maximum growth assumed", 0.05, 0.40, 0.20, 0.01)
-                cfg["target_peg"] = st.slider("Target PEG for the exit multiple", 0.8, 2.5, 1.5, 0.1)
-                cfg["max_pe"] = st.slider("Maximum exit P/E", 12.0, 45.0, 30.0, 1.0)
+                st.caption("The six valuation sliders (margin of safety, required return, growth basis, maximum growth, "
+                           "target PEG and maximum exit P/E) moved. Run a company, open its Valuation tab, and they sit "
+                           "right above the numbers they change.")
             with t_macro:
                 st.caption("Optional. Everything here is off by default. With both boxes unticked, scores and the forward "
                            "valuation are exactly as before.")
                 cfg["link_r"] = st.checkbox(
                     "Tie the required return to the 10-year yield", value=False, key="link_r",
                     help="Required return = 10-year government yield + equity risk premium. US-dollar stocks use the US yield "
-                         "(live, or typed in below); Indian stocks use the India yield typed in below. The fixed slider "
-                         "under Valuation is the fallback when no yield is available.")
+                         "(live, or typed in below); Indian stocks use the India yield typed in below. The Required annual "
+                         "return slider in the Valuation tab of the result is the fallback when no yield is available.")
                 cfg["link_floor"] = st.checkbox(
                     "Tie the exit-multiple floor to rates", value=False, key="link_floor",
                     help=f"Replaces the fixed {MIN_PE:.0f}x floor with 1 / (required return - long-run growth), kept between "
@@ -4140,6 +4429,7 @@ def run_macro(cfg):
 
 def main():
     show_html(f"<style>{STYLE}</style>{brand_html()}")
+    seed_valuation()        # the valuation sliders live in the result's Valuation tab; their values are read from here
     cfg, clicked = controls()
     if clicked:
         begin_run(cfg)
@@ -4159,7 +4449,7 @@ def main():
             st.caption(md_plain(st.session_state[LOOKUP_NOTE]))
         try:
             if active["mode"] == MODE_PUBLIC:
-                run_public(active)
+                run_public({**active, **valuation_values()})        # the sliders act at once: no second tap on Run audit
             elif active["mode"] == MODE_MACRO:
                 run_macro(active)
             else:
@@ -4189,7 +4479,11 @@ def main():
             "default; utilities and cyclicals carry a caution.\n"
             "- **Forward valuation:** a transparent illustration built from conservative, capped growth, an exit "
             "multiple that can shrink but never expands, and a margin of safety. It is deliberately harsh on "
-            "high-multiple growth stocks. Analyst targets are shown for reference and never used.\n"
+            "high-multiple growth stocks. Analyst targets are shown for reference and never used. The six valuation "
+            "sliders sit in the Valuation tab beside the numbers they change and act as soon as you let go. The "
+            "margin of safety only moves the entry price: fair value and the implied return do not depend on it, and "
+            "the implied return does not depend on the required return either. The model gives no premium for quality, "
+            "because the exit multiple never exceeds today's.\n"
             "- **Macro overlay (optional, off by default):** the rate links change only the required return and the "
             "exit-multiple floor inside the illustrative forward valuation, never a pillar score. The stress tests and "
             "the macro backdrop are information only, and regulation is a flag you set yourself. The caution rules and "
