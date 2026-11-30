@@ -62,6 +62,14 @@ Version 2.5 puts the valuation sliders next to the numbers they change. The scor
                      slider is released, with no second tap on Run audit. They show what each number was at the
                      default settings, and a grey note says when a slider cannot move this particular stock.
 
+Version 2.6 adds a Filing notes strip at the top of a US result. Display only: no score, label, gate or valuation changes:
+  * Filing notes   - from the company's own SEC 8-K filings: restatement notices (item 4.02), auditor changes (4.01),
+                     impairments (2.06), listing notices (3.01), bankruptcy (1.03) and debt triggers (2.04) filed in the
+                     last year, and officer or director changes (5.02) and new financial obligations (2.03) that are
+                     recent. It needs the same SEC contact email as the filings list, but not the Context tab. It lists
+                     what was filed and does not say whether an event is good or bad. It does not read the commitments
+                     and guarantees that sit in the notes of a 10-K or 10-Q.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -124,7 +132,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.5 (live valuation sliders beside the numbers; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.6 (filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -1605,6 +1613,42 @@ FILING_ITEMS = {
     "9.01": ("Financial statements and exhibits", "Exhibits"),
 }
 FILING_READ_FIRST = ("1.03", "2.04", "2.06", "3.01", "4.01", "4.02")     # the app's own shortlist, not a verdict
+
+# Version 2.6: the Filing notes strip at the top of a US result. It points at filings and never grades them. The read-first
+# items above count when they were filed anywhere in the filings window; the two items below count only when recent.
+NOTE_RECENT_DAYS = {"5.02": 90, "2.03": 180}          # item -> how many days back it still counts
+NOTE_ORDER = ("4.02", "1.03", "3.01", "2.04", "4.01", "2.06", "5.02", "2.03")      # tie-break for notes of the same date
+NOTE_TEXT = {                                          # item -> (short title, what it is and what to look for)
+    "4.02": ("Past accounts should not be relied on",
+             "Item 4.02 is filed when the company, its board or its auditor concludes that financial statements it has "
+             "already published should no longer be relied on, which usually leads to a restatement. Open the filing to "
+             "see which periods are affected and why."),
+    "1.03": ("Bankruptcy or receivership",
+             "Item 1.03 is filed when the company, or a court, starts a bankruptcy or receivership process. Open the "
+             "filing for the court, the date and what the company says happens next."),
+    "3.01": ("Listing notice",
+             "Item 3.01 is filed when the exchange tells the company that it no longer meets a listing rule, or when "
+             "the company moves or ends its listing. Open the filing to see which rule and how long the company has "
+             "to put it right."),
+    "2.04": ("Debt terms triggered",
+             "Item 2.04 is filed when an event, such as a missed payment or a broken loan condition, lets lenders ask "
+             "for repayment sooner or raises what is owed. Open the filing for the amounts and what the company plans "
+             "to do."),
+    "4.01": ("Change of auditor",
+             "Item 4.01 is filed when the company's auditor resigns, is dismissed or is replaced. The filing has to say "
+             "whether there were disagreements or reportable events with the old auditor, so read that part."),
+    "2.06": ("Material impairment",
+             "Item 2.06 is filed when the company concludes that an asset, such as goodwill, a plant or an investment, "
+             "is worth materially less than its book value and will be written down. It can mean that a deal or a "
+             "business did not work out as planned. Open the filing for the amount and the asset."),
+    "5.02": ("Director or officer change",
+             "Item 5.02 covers directors and senior officers, such as the chief executive or chief financial officer, "
+             "leaving, being appointed or changing their terms. Open the filing to see who it is and whether a reason "
+             "is given."),
+    "2.03": ("New financial obligation",
+             "Item 2.03 covers new borrowing, a credit line, or an obligation outside the balance sheet, such as a "
+             "guarantee. Most are routine borrowing. Open the filing for the size, the terms and what it is for."),
+}
 _ITEM_CODE = re.compile(r"\b[1-9]\.[0-9]{2}\b")
 _ITEM_HEADING = re.compile(r"(?im)^[ \t]*item[ \t]+([1-9]\.[0-9]{2})\b")
 
@@ -1785,9 +1829,9 @@ def collect_filings(m, cfg, get_tickers=None, get_submissions=None, get_text=Non
     out = {"status": "ok", "ticker": ticker, "cik": None, "name": "", "rows": [], "counts": [], "forms": {},
            "window_start": None, "coverage_start": None, "short_coverage": False, "catalyst": None, "browse_url": None,
            "text_read": 0, "text_unread": 0, "n_window": 0, "n_after": 0, "notes": [], "errors": [],
-           "fetched_at": now.strftime("%d %b %Y %H:%M UTC")}
+           "note_hits": [], "today": None, "fetched_at": now.strftime("%d %b %Y %H:%M UTC")}
     errors = out["errors"]
-    if not ticker or market_for(m) != "US":
+    if not ticker or filings_market(m) != "US":
         out["status"] = "not_us"
         return out
     contact = sec_contact(cfg)
@@ -1824,6 +1868,7 @@ def collect_filings(m, cfg, get_tickers=None, get_submissions=None, get_text=Non
 
     today_iso = _clean_day(today) if today else None
     today_iso = today_iso or now.strftime("%Y-%m-%d")
+    out["today"] = today_iso
     start = _add_days(today_iso, -FILINGS_WINDOW_DAYS)
     catalyst = _clean_day(cfg.get("ctx_date")) if str(cfg.get("ctx_date") or "").strip() else None
     if catalyst:
@@ -1855,7 +1900,7 @@ def collect_filings(m, cfg, get_tickers=None, get_submissions=None, get_text=Non
     if failed:
         errors.append(f"SEC filing text: {_sec_error(last_exc)} ({failed} filing{'s' if failed != 1 else ''})")
 
-    counts, forms = {}, {}
+    counts, forms, hits = {}, {}, []
     for r in window:
         forms[r["form"]] = forms.get(r["form"], 0) + 1
         if r["form"] == "8-K":                               # an amendment repeats an earlier event, so it is not counted
@@ -1864,8 +1909,11 @@ def collect_filings(m, cfg, get_tickers=None, get_submissions=None, get_text=Non
                     c = counts.setdefault(code, {"code": code, "n": 0, "latest": r["date"]})
                     c["n"] += 1
                     c["latest"] = max(c["latest"], r["date"])
+                    if code in NOTE_TEXT:                    # the Filing notes strip needs the date and link of each one
+                        hits.append({"code": code, "date": r["date"], "url": r["url"]})
     out["counts"] = sorted(counts.values(), key=lambda c: (-c["n"], c["code"]))
     out["forms"] = forms
+    out["note_hits"] = hits
     out["rows"] = [{**r, "after": bool(catalyst and r["date"] >= catalyst)} for r in window[:FILINGS_LIST_ROWS]]
     out["n_window"] = len(window)
     out["n_after"] = sum(1 for r in window if catalyst and r["date"] >= catalyst)
@@ -1900,6 +1948,46 @@ def filings_glance(fl):
         lines.append(f"{n} filing{'s' if n != 1 else ''} listed since your date ({fl['catalyst']})." if n
                      else f"No filings are listed since your date ({fl['catalyst']}).")
     return lines
+
+
+def filing_notes(fl, today=None):
+    """What the Filing notes strip lists, from the hits collect_filings kept. Two groups: the app's read-first items (any
+    filed inside the filings window) and the recent-only items (officer or director changes, new obligations). Newest
+    first inside a group. It restates the list and grades nothing. Never raises, whatever it is given."""
+    if not isinstance(fl, dict) or fl.get("status") != "ok":
+        return []
+    try:
+        return _filing_notes(fl, today)
+    except Exception:  # noqa: BLE001 - an extra: odd input gives no notes, and never stops the screen
+        return []
+
+
+def _filing_notes(fl, today):
+    day = ((_clean_day(today) if today else None) or _clean_day(fl.get("today"))
+           or datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    hits = fl.get("note_hits")
+    found = {}
+    for hit in hits if isinstance(hits, list) else []:
+        if not isinstance(hit, dict):
+            continue
+        code, when = hit.get("code"), _clean_day(hit.get("date"))
+        if not isinstance(code, str) or code not in NOTE_TEXT or when is None:
+            continue
+        back = NOTE_RECENT_DAYS.get(code)
+        if back is not None and when < _add_days(day, -back):
+            continue
+        g = found.setdefault(code, {"code": code, "n": 0, "latest": when, "url": hit.get("url")})
+        g["n"] += 1
+        if when > g["latest"]:
+            g["latest"], g["url"] = when, hit.get("url")
+    notes = []
+    for g in found.values():
+        back = NOTE_RECENT_DAYS.get(g["code"])
+        title, why = NOTE_TEXT[g["code"]]
+        notes.append({**g, "tier": "first" if back is None else "look", "back": back, "title": title, "why": why})
+    notes.sort(key=lambda n: (n["tier"] != "first", -datetime.strptime(n["latest"], "%Y-%m-%d").toordinal(),
+                              NOTE_ORDER.index(n["code"])))
+    return notes
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2121,6 +2209,17 @@ def market_for(m):
         return "US"
     if cur == "INR" or (not cur and str(m.get("ticker") or "").upper().endswith((".NS", ".BO"))):
         return "IN"
+    return None
+
+
+def filings_market(m):
+    """'US' when the SEC lookup applies: a listing that trades in US dollars or, in the reduced-data mode, where Yahoo gave
+    no currency at all, a plain ticker (Yahoo ends every non-US listing with a dot and a code). Otherwise None."""
+    if market_for(m) == "US":
+        return "US"
+    ticker = str(m.get("ticker") or "").strip().upper()
+    if m.get("reduced") and not str(m.get("currency") or "").strip() and ticker and listing_scope(ticker) == "US":
+        return "US"
     return None
 
 
@@ -3619,6 +3718,141 @@ def show_filings(fl):
     st.caption(esc(f"Fetched {fl['fetched_at']} from the SEC's public EDGAR service."))
 
 
+# ---- the Filing notes strip (version 2.6): a few tap-open rows at the top of a US result. Display only.
+NOTES_FOOT = (
+    "From the company's 8-K filings since {start}, by the SEC's own item codes. Information only: it never changes a "
+    "score, an entry price or a rating. An item can be routine or serious, so open the filing. Commitments, guarantees "
+    "and other obligations in the notes of the 10-K and 10-Q are not read here, and news that is not in a filing is "
+    "not seen."
+)
+NOTES_STATUS = {
+    "not_us": "Filing notes cover US-registered companies only. For this stock, read the company's own announcements on "
+              "its investor-relations page and in the exchange's announcements section.",
+    "needs_contact": "Filing notes are off until the SEC has a contact email: type one under Settings (Context tab) or set "
+                     "SEC_CONTACT in the app's secrets, then tap Run audit again. They point at restatement notices, "
+                     "auditor changes, impairments, listing notices, defaults and recent officer or director changes in a "
+                     "US company's SEC filings. To hide this line, untick Include recent SEC filings under Settings "
+                     "(Context tab).",
+    "needs_contact_secret": "Filing notes are off in this mode because it has no box for the SEC contact email. Set "
+                            "SEC_CONTACT in the app's secrets, or run the company on the Stocks screen, where the email can "
+                            "be typed under Settings (Context tab).",
+    "bad_contact": "Filing notes: the contact email does not look like an email address, so nothing was sent to the SEC.",
+    "not_found": "Filing notes: the SEC's company list has no entry for {ticker}. It may not be registered with the SEC, "
+                 "or Yahoo may use a different symbol.",
+    "error": "Filing notes could not be loaded just now (the SEC's service may be busy). The rest of the page is "
+             "unaffected. Tap Run audit again in a minute.",
+}
+
+
+def filing_notes_html(notes, start):
+    """The notes as tap-open rows (the same rows as the pillar list). Everything that is not fixed text in this file goes
+    through h(). The block holds no links, because the app's HTML blocks never do: they sit on one plain line below."""
+    rows = []
+    for n in notes:
+        kind, badge = ("mixed", "Read first") if n["tier"] == "first" else ("insufficient", "Note")
+        s = "" if n["n"] == 1 else "s"
+        span = f"since {start}" if n["back"] is None else f"in the last {n['back']} days"
+        sub = f"Item {n['code']} · newest {n['latest']} · {n['n']} filing{s} {span}"
+        head = (f'<div class="sa-rt"><div><span class="sa-pn">{h(n["title"])}</span><div class="sa-pm">{h(sub)}</div></div>'
+                f'<span class="sa-sc">{h(badge)}</span><span class="sa-chev">&rsaquo;</span></div>')
+        rows.append(f'<details class="sa-row sa-{kind}"><summary>{head}</summary><div class="sa-note">{h(n["why"])}</div></details>')
+    return f'<div class="sa-h">Filing notes</div><div class="sa-rows">{"".join(rows)}</div>'
+
+
+def sec_archive_link(url):
+    """The address when it is a filing document in the SEC's own archive, else None. Checked piece by piece, so it is safe
+    inside a markdown link (no space, bracket, parenthesis or quote can get through)."""
+    if isinstance(url, str) and re.fullmatch(
+            r"https://www\.sec\.gov/Archives/edgar/data/[0-9]{1,10}/[0-9]{18}/[A-Za-z0-9][A-Za-z0-9_.\-]{0,120}", url):
+        return url
+    return None
+
+
+def filing_notes_links(notes):
+    """One markdown line of links, one per note, to the newest filing behind it. '' when no note has a usable address."""
+    links = []
+    for n in notes:
+        if not isinstance(n, dict):
+            continue
+        url, code, day = sec_archive_link(n.get("url")), n.get("code"), n.get("latest")
+        if url and isinstance(code, str) and code in NOTE_TEXT and isinstance(day, str) and _clean_day(day) == day:
+            links.append(f"[{code}, {day}]({url})")
+    return ("Newest filing behind each note, on the SEC's site: " + " · ".join(links)) if links else ""
+
+
+def notes_start(fl):
+    """The day the strip's reading really starts: the filings window, or the day the SEC's list begins when that is later
+    (a recently listed company, or a heavy filer whose list is cut short)."""
+    start, first = fl.get("window_start"), fl.get("coverage_start")
+    if fl.get("short_coverage") and isinstance(start, str) and isinstance(first, str) and first > start:
+        return first
+    return start
+
+
+def notes_short_line(fl):
+    """The sentence that says so, or '' when the whole window was covered."""
+    start = notes_start(fl)
+    return f" The SEC's list for this company starts on {start}, so nothing earlier was checked." if start != fl.get("window_start") else ""
+
+
+def filing_notes_quiet(fl):
+    """The one line shown when no note applies, or when the list cannot be checked. It never says 'all clear'."""
+    forms, start = fl.get("forms") or {}, notes_start(fl)
+    if not forms.get("8-K") and forms.get("6-K"):
+        return ("Filing notes: this company files 6-K reports, which carry no item codes, so restatement notices, auditor "
+                "changes and the like cannot be picked out here. The list of its filings is on EDGAR.")
+    if not fl.get("n_window"):
+        return f"Filing notes: no 8-K filings are listed since {start}."
+    line = (f"Filing notes: nothing on the read-first list (restatement notices, auditor changes, impairments, listing "
+            f"notices, defaults) in this company's 8-K filings since {start}, and no recent officer or director change "
+            "or new financial obligation.")
+    unread = fl.get("text_unread") or 0
+    if unread:
+        line += f" {unread} filing{'s' if unread != 1 else ''} had no item codes that could be read, so {'they' if unread != 1 else 'it'} could not be checked."
+    return line + " Commitments and guarantees in the notes of the 10-K and 10-Q are not read here." + notes_short_line(fl)
+
+
+def show_filing_notes(fl, typed_email_possible=True):
+    """The strip itself. fl is what collect_filings returned (None when the filings box is unticked). Display only.
+    typed_email_possible is False in the Pre-profit mode, which has no Settings field for the SEC contact email."""
+    if not isinstance(fl, dict):
+        return
+    status = fl.get("status")
+    if status != "ok":
+        key = "needs_contact_secret" if status == "needs_contact" and not typed_email_possible else status
+        line = NOTES_STATUS.get(key, NOTES_STATUS["error"]).format(ticker=plain(fl.get("ticker")) or "this ticker")
+        raw = fl.get("errors") if status == "error" else None
+        details = ([d for d in (plain(e).rstrip(".") for e in raw if isinstance(e, str)) if d]
+                   if isinstance(raw, list) else [])
+        if details:                 # what the SEC answered, in the app's own words (a name and a code, never the email)
+            line += f" Details: {details[0]}."
+        st.caption(esc(line))
+        return
+    notes = filing_notes(fl)
+    if not notes:
+        st.caption(esc(filing_notes_quiet(fl)))
+        return
+    show_html(filing_notes_html(notes, notes_start(fl)))
+    links = filing_notes_links(notes)
+    if links:
+        st.markdown(links)
+    st.caption(esc(NOTES_FOOT.format(start=notes_start(fl)) + notes_short_line(fl)))
+
+
+def load_filing_notes(m, cfg):
+    """collect_filings for the strip. None when the filings box is unticked. Never raises: a failure becomes a status."""
+    if not cfg.get("ctx_filings", True):
+        return None
+    try:
+        fetches = bool(str(m.get("ticker") or "").strip()) and filings_market(m) == "US" and valid_contact(sec_contact(cfg))
+        if fetches:
+            with st.spinner("Checking recent SEC filings..."):
+                return collect_filings(m, cfg)
+        return collect_filings(m, cfg)
+    except Exception as exc:  # noqa: BLE001 - the filing notes are an extra: they must never stop the screen
+        return {"status": "error", "errors": [type(exc).__name__]}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # 8. RENDERERS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3707,6 +3941,11 @@ def render_public(m, cfg):
     show_html(tiles_html([tile_html("Data coverage", f"{coverage:.0%}", f"{have} of {len(pillars)} pillars had data"), entry]))
     show_html(group_tiles_html(groups))
     show_findings(hard, soft, flags)
+    filings = load_filing_notes(m, cfg)           # None when the filings box is unticked; the Context tab reuses it below
+    try:
+        show_filing_notes(filings)
+    except Exception:  # noqa: BLE001 - an extra above the tabs must never stop the screen
+        pass
 
     flagged = bool(stress) and any(r["status"] == "risk" for r in stress)
     show_ctx = bool(cfg.get("show_context"))
@@ -3730,12 +3969,6 @@ def render_public(m, cfg):
             try:
                 with st.spinner("Fetching sector and market prices (the first load can be slow; later loads use a cache)..."):
                     ctx = collect_context(m, cfg)
-                    filings = None
-                    if cfg.get("ctx_filings", True):
-                        try:
-                            filings = collect_filings(m, cfg)
-                        except Exception as exc:  # noqa: BLE001 - the filings panel is an extra inside an extra
-                            filings = {"status": "error", "errors": [type(exc).__name__]}
                 show_context(ctx, m, filings)
             except Exception as exc:  # noqa: BLE001 - an optional extra must never stop the screen
                 say("info", f"The context tab could not be built ({type(exc).__name__}). The screen above is unaffected.")
@@ -3744,7 +3977,7 @@ def render_public(m, cfg):
         st.dataframe(raw_inputs_table(m), hide_index=True)
 
 
-def render_venture(vi, fade, cost_ratio):
+def render_venture(vi, fade, cost_ratio, cfg=None, subject=None):
     s = vi["sym"]
     d = venture_derive(vi)
     pillars = build_venture_pillars(vi, d)
@@ -3768,6 +4001,11 @@ def render_venture(vi, fade, cost_ratio):
         tile_html("Data coverage", f"{coverage:.0%}", "Share of pillar weight that has data"),
     ]))
     show_findings(hard, soft, flags)
+    if cfg is not None and subject:                  # a listed company: the same Filing notes strip as a public result
+        try:
+            show_filing_notes(load_filing_notes(subject, cfg), typed_email_possible="sec_contact" in cfg)
+        except Exception:  # noqa: BLE001 - an extra above the tabs must never stop the screen
+            pass
 
     t1, t2, t3 = st.tabs(["Scorecard", "Projection", "Inputs"])
     with t1:
@@ -4266,7 +4504,8 @@ def controls():
             with t_context:
                 st.caption("Optional. Off by default. Adds a tab with the stock's sector against the market, trend health, how "
                            "the sector held up in past sell-offs, an all-sector leaderboard, headlines and a research "
-                           "checklist. Information only: the rating never changes.")
+                           "checklist. Information only: the rating never changes. The Filing notes strip near the top "
+                           "of a US result is separate from this tab: it follows the SEC filings box below.")
                 cfg["show_context"] = st.checkbox(
                     "Show the sector & market context tab", value=False, key="show_ctx",
                     help="Fetches price history for the stock, its sector and the market from Yahoo Finance when you tap Run audit.")
@@ -4292,7 +4531,10 @@ def controls():
                 cfg["ctx_filings"] = st.checkbox(
                     "Include recent SEC filings (US companies)", value=True, key="ctx_filings",
                     help="Lists the company's recent 8-K reports (agreements, completed acquisitions, equity sales, officer "
-                         "changes and so on) from SEC EDGAR. Nothing is fetched until you give a contact email below.")
+                         "changes and so on) from SEC EDGAR in the Context tab, and puts a short Filing notes strip near the "
+                         "top of a US result when the filings include a restatement notice, an auditor change, an impairment, "
+                         "a listing notice, a default or a recent officer or director change. The strip does not need the "
+                         "Context tab. Nothing is fetched until you give a contact email below.")
                 cfg["sec_contact"] = st.text_input(
                     "Contact email for the SEC (needed for filings)", value="", max_chars=100, key="sec_contact",
                     help="The SEC asks every automated request to carry a contact email. It is sent to the SEC with each "
@@ -4387,7 +4629,7 @@ def run_public(cfg):
                            "TAM or change the projection assumptions.")
             if m.get("reduced"):
                 show_reduced(m["reduced"])
-            render_venture(venture_inputs_from_snapshot(snap), DEFAULT_FADE, DEFAULT_COST_RATIO)
+            render_venture(venture_inputs_from_snapshot(snap), DEFAULT_FADE, DEFAULT_COST_RATIO, cfg, subject=m)
             return
         if choice == LOSS_SCREEN:
             say("warning", "**Trailing net income is negative.** Your Settings say to always run the quality screen, "
@@ -4409,7 +4651,9 @@ def run_venture(cfg):
             nrr=cfg["nrr"] / 100 if cfg["nrr"] else None,
             tam=None if cfg["tam"] == TAM_UNKNOWN else cfg["tam"],
         )
+        subject = {"ticker": snap["ticker"], "currency": (snap.get("info") or {}).get("currency"), "reduced": snap.get("reduced")}
     else:
+        subject = None
         vi = {
             "name": cfg["name"] or "Startup", "ticker": None, "sym": cfg["sym"], "source": "manual",
             "fetched_at": None, "revenue": cfg["arr"], "growth": cfg["growth"] / 100,
@@ -4417,7 +4661,7 @@ def run_venture(cfg):
             "tam": None if cfg["tam"] == TAM_UNKNOWN else cfg["tam"],
             "cash": cfg["cash"], "debt": None, "burn": cfg["burn"],
         }
-    render_venture(vi, cfg["fade"], cfg["cost_ratio"])
+    render_venture(vi, cfg["fade"], cfg["cost_ratio"], cfg, subject=subject)
 
 
 def run_macro(cfg):
@@ -4502,6 +4746,16 @@ def main():
             "acquisitions to weaker average returns, but those findings come from older samples, are disputed in "
             "places and have tended to weaken once published, so the figures are shown for your own due diligence "
             "and not scored.\n"
+            "- **Filing notes (US companies, near the top of a result):** a short strip built from the same 8-K filings "
+            "and the same contact email, whether or not the Context tab is on. It points at restatement notices (item "
+            "4.02), bankruptcy filings (1.03), listing notices (3.01), triggered debt terms (2.04), auditor changes "
+            "(4.01) and impairments (2.06) from the filings period, and at officer or director changes (5.02, last 90 "
+            "days) and new financial obligations (2.03, last 180 days). Each row opens to a plain description, with a "
+            "link to the newest filing below the strip. It is information only: it never changes a score, an entry "
+            "price, a label or a gate, and an item can be routine or serious, so the filing has to be read. It does "
+            "not read the commitments and guarantees in the notes of the 10-K and 10-Q, and it cannot see news that is "
+            "not in a filing. A strip that is empty or absent is not an all-clear. It covers US-registered companies "
+            "only.\n"
             "- **Venture projection:** revenue growth fades each year while the cost base grows more slowly, "
             "which gives a breakeven year and a funding gap. It is a what-if tool, not a forecast.\n"
             "- **Finding a company:** type a company name or a ticker symbol. Names are matched by Yahoo Finance's own "
