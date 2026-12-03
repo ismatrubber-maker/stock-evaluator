@@ -80,6 +80,13 @@ Version 2.7 adds three views to the Valuation tab. Display only: no score, label
   * Long-horizon what-if - a growth path of your own over 3, 5, 7 or 10 years and an exit P/E, with the fair value, the return a year
                      and the growth in year 1 that today's price would need. It sits in a folded section.
 
+Version 2.7.1 fixes a blank Valuation tab. The valuation starts from Yahoo's trailing EPS, and when that one field was missing for
+a company that earns money (it happened for Nvidia) there was nothing to start from. Now, only when it is missing, the EPS is taken
+from Yahoo's second EPS field, or worked out from the price and Yahoo's trailing P/E, or from trailing net income and the share
+count, or taken as the latest annual EPS, in that order, and the Valuation tab says which. A figure Yahoo did send is never replaced.
+When no valuation can be made the tab now lists the price, EPS, P/E and net income the app did receive. The model, the scores, the
+labels, the gates and the entry price work exactly as before.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -142,7 +149,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.7 (valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.7.1 (a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -643,6 +650,40 @@ def fetch_snapshot(ticker: str) -> dict:
         return rebuild_snapshot(ticker, refused)
 
 
+EPS_SOURCES = {        # what the Valuation tab says when the trailing EPS did not come from Yahoo's trailingEps
+    "second": "taken from Yahoo's second earnings-per-share field, because its main one was missing",
+    "pe": "worked out from the price and Yahoo's trailing P/E, because its earnings-per-share fields were missing",
+    "ni_shares": "worked out from trailing net income and the share count, because Yahoo's earnings-per-share fields were missing",
+    "annual": "the latest annual figure, not trailing twelve months, because Yahoo's earnings-per-share fields were missing",
+}
+
+
+def trailing_eps(info, price, annual_pts):
+    """Trailing earnings per share -> (value, source). The source is None when Yahoo's own trailingEps was used, and otherwise a key
+    of EPS_SOURCES. A figure Yahoo did send is never replaced, even when it is zero or negative. Only when trailingEps is missing
+    are these tried, in this order: Yahoo's second EPS field; the price divided by Yahoo's trailing P/E; trailing net income
+    divided by shares outstanding; the latest annual EPS from the income statement. The last two are in the reporting currency,
+    so they are used only when the price and the financials are known to be in the same one."""
+    eps = first_num(info, "trailingEps")
+    if eps is not None:
+        return eps, None
+    eps = first_num(info, "epsTrailingTwelveMonths")
+    if eps is not None:
+        return eps, "second"
+    pe = first_num(info, "trailingPE")
+    if price and pe and pe > 0:
+        return price / pe, "pe"
+    cur, fcur = info.get("currency"), info.get("financialCurrency")
+    if cur and fcur and cur == fcur:
+        ni = first_num(info, "netIncomeToCommon")
+        shares = next((v for v in (num(info.get(k)) for k in ("sharesOutstanding", "impliedSharesOutstanding")) if v and v > 0), None)
+        if ni is not None and shares:
+            return ni / shares, "ni_shares"
+        if annual_pts:
+            return annual_pts[-1][1], "annual"
+    return None, None
+
+
 def extract_public_metrics(snap):
     """Turn a snapshot into the plain metrics the public screen needs. Missing -> None, never a default."""
     info, inc, bal, cf = snap["info"], snap["income"], snap["balance"], snap["cashflow"]
@@ -740,7 +781,7 @@ def extract_public_metrics(snap):
     m["sbc_pct"] = sbc / rev_latest if (sbc is not None and rev_latest and rev_latest > 0) else None
 
     # Valuation ------------------------------------------------------------------
-    m["eps_ttm"] = first_num(info, "trailingEps")
+    m["eps_ttm"], m["eps_src"] = trailing_eps(info, m["price"], stmt_series(inc, "Diluted EPS", "Basic EPS"))
     pe = first_num(info, "trailingPE")
     if pe is None and m["price"] and m["eps_ttm"] and m["eps_ttm"] > 0:
         pe = m["price"] / m["eps_ttm"]
@@ -3366,8 +3407,9 @@ def raw_inputs_table(m):
         ("Total debt", fmt_big(m["total_debt"], fs)),
         ("Cash and short-term investments", fmt_big(m["cash"], fs)),
         ("Book equity (latest annual)", fmt_big(m["equity"], fs)),
-        ("EPS (latest annual, rebuilt)" if m.get("reduced") else "Trailing EPS", fmt_price(m["eps_ttm"], s)),
-        ("P/E (on the latest annual EPS)" if m.get("reduced") else "Trailing P/E", fmt_x(m["pe_ttm"])),
+        ("EPS (latest annual, rebuilt)" if m.get("reduced") else "EPS (latest annual)" if m.get("eps_src") == "annual" else
+         "Trailing EPS (worked out)" if m.get("eps_src") else "Trailing EPS", fmt_price(m["eps_ttm"], s)),
+        ("P/E (on the latest annual EPS)" if m.get("reduced") or m.get("eps_src") == "annual" else "Trailing P/E", fmt_x(m["pe_ttm"])),
         (f"PEG ({m['peg_source']})", fmt_x(m["peg"], 2)),
         ("Revenue CAGR", "n/a" if m["rev_cagr"] is None else f"{fmt_pct(m['rev_cagr'])} over {m['rev_years']} years"),
         ("Net income CAGR", "n/a" if m["ni_cagr"] is None else f"{fmt_pct(m['ni_cagr'])} over {m['ni_years']} years"),
@@ -3489,14 +3531,56 @@ def show_views(m, fwd, fcfg):
         show_horizon(m, fwd, fcfg)
 
 
+def eps_source_note(m):
+    """One sentence when the trailing EPS did not come straight from Yahoo's trailingEps, else an empty string."""
+    how = EPS_SOURCES.get(m.get("eps_src"))
+    if not how or m.get("eps_ttm") is None:
+        return ""
+    note = f"Trailing EPS of {fmt_price(m['eps_ttm'], m['sym'])} is {how}."
+    if m.get("eps_src") == "annual":
+        note += " For a company whose earnings are growing fast it can differ a lot from the trailing figure, so treat the valuation as rough."
+    return note
+
+
+def received_line(m):
+    """For the day no valuation can be made: the four numbers it starts from, as the app holds them, with 'missing' where Yahoo sent
+    none. Empty for the currency mismatch, which has its own explanation."""
+    if m.get("currency_mismatch"):
+        return ""
+    s, fs = m["sym"], m["fin_sym"]
+
+    def money(v, sym, big=False):
+        if v is None:
+            return "missing"
+        return ("-" if v < 0 else "") + (fmt_big(abs(v), sym) if big else fmt_price(abs(v), sym))
+
+    pe = "missing" if m.get("pe_ttm") is None else fmt_x(m["pe_ttm"])
+    return (f"What the app received for {m.get('ticker') or 'this stock'}: price {money(m.get('price'), s)}, trailing EPS "
+            f"{money(m.get('eps_ttm'), s)}, trailing P/E {pe}, net income (TTM) {money(m.get('ni_ttm'), fs, True)}. If one of them is "
+            "missing for a company that earns money, Yahoo's answer was probably incomplete. The app keeps Yahoo's answers for an "
+            "hour, so try again later, or reboot the app from Manage app to clear them. The Inputs tab lists everything it received.")
+
+
 def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
     if fwd is None:
         say("info", msg)
+        try:
+            line = received_line(m)
+            if line:
+                st.caption(esc(line))
+        except Exception:  # noqa: BLE001 - an extra line must never stop the Valuation tab
+            pass
         return
     s, fs = m["sym"], m["fin_sym"]
     floor = cfg.get("min_pe", MIN_PE)
     floor_txt = f"{floor:.0f}" if floor == MIN_PE else f"{floor:.1f}"
     st.caption("Illustrative model, not a forecast. Every assumption is listed below, and the sliders change them.")
+    try:
+        note = eps_source_note(m)
+        if note:
+            st.caption(esc(note))
+    except Exception:  # noqa: BLE001 - an extra line must never stop the Valuation tab
+        pass
     if rates is not None:  # a rate link that fell back to the fixed values is never silent
         for note in rates["notes"]:
             say("warning", note)
@@ -4981,6 +5065,10 @@ def main():
             "long-horizon what-if takes a growth path, a number of years and an exit P/E that you choose. They are "
             "illustrations, not forecasts or targets, they use no data beyond what the valuation already uses, and they "
             "never change a score, a label, a gate or the entry price.\n"
+            "- **When Yahoo leaves out the earnings figure:** the valuation starts from Yahoo's trailing EPS. If that one field is "
+            "missing, the app tries Yahoo's second EPS field, then the price divided by Yahoo's trailing P/E, then trailing net "
+            "income divided by the share count, then the latest annual EPS, and the Valuation tab says which it used. A figure "
+            "Yahoo did send is never replaced. If none of them is available the tab lists what the app did receive.\n"
             "- **Macro overlay (optional, off by default):** the rate links change only the required return and the "
             "exit-multiple floor inside the illustrative forward valuation, never a pillar score. The stress tests and "
             "the macro backdrop are information only, and regulation is a flag you set yourself. The caution rules and "
