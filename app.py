@@ -87,6 +87,13 @@ count, or taken as the latest annual EPS, in that order, and the Valuation tab s
 When no valuation can be made the tab now lists the price, EPS, P/E and net income the app did receive. The model, the scores, the
 labels, the gates and the entry price work exactly as before.
 
+Version 2.7.2 makes the pinned strip of the Valuation tab readable and the text in its boxes larger. The strip took its background from
+the phone's dark-mode setting but its text colour from the app's own theme, and this app is drawn light whatever the phone says, so a
+phone in dark mode gave a dark box with dark text. The strip now carries its own background and text colour as a pair, chosen from the
+theme Streamlit reports for the page (st.context.theme.type, in newer Streamlit versions) and light when it does not say. The labels,
+numbers and notes in the tiles, the bear/base/bull tiles and the grey notes under the sliders are larger. Display only: no number,
+score, label, gate or entry price changes.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -149,7 +156,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.7.1 (a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.7.2 (the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -3091,7 +3098,9 @@ def funding_message(summary, cash, sym):
 #   * each block is one line with no blank lines and no leading spaces, because markdown ends an HTML block at a blank
 #     line and turns a line indented by four spaces into code;
 #   * colours are tints of one hue over the page background, and text inherits the page colour, so a block reads the
-#     same on a light page and on a dark one (the phone's dark mode switches Streamlit's theme).
+#     same on a light page and on a dark one. The phone's dark mode does not decide that: this app's .streamlit/config.toml sets
+#     theme options without a base, so the page is light on a phone in dark mode. The one block that needs an opaque background
+#     of its own, the pinned strip, therefore gets its background and its text colour together, from strip_css().
 # The CSS at the end of STYLE that touches Streamlit's own widgets is cosmetic only: if a selector stops matching in a
 # future Streamlit version the widget simply keeps its default look.
 STYLE = """
@@ -3126,9 +3135,9 @@ STYLE = """
 .sa-tiles .sa-tile:last-child:nth-child(odd){grid-column:1/-1}
 @media (min-width:640px){.sa-tiles.sa-four{grid-template-columns:repeat(4,minmax(0,1fr))}.sa-tiles.sa-four .sa-tile:last-child:nth-child(odd){grid-column:auto}}
 .sa-tile{border:1px solid var(--sa-line);border-radius:12px;padding:10px 12px;background:var(--sa-fill);display:flex;flex-direction:column}
-.sa-tl{font-size:.74rem;opacity:.66;overflow-wrap:anywhere}
-.sa-tv{font-size:1.2rem;font-weight:700;margin-top:.12rem;overflow-wrap:anywhere}
-.sa-ts{font-size:.76rem;opacity:.66;margin-top:.12rem;line-height:1.3}
+.sa-tl{font-size:.8rem;opacity:.74;overflow-wrap:anywhere}
+.sa-tv{font-size:1.3rem;font-weight:700;margin-top:.12rem;overflow-wrap:anywhere}
+.sa-ts{font-size:.82rem;opacity:.74;margin-top:.12rem;line-height:1.3;overflow-wrap:anywhere}
 .sa-mini{height:5px;border-radius:99px;background:var(--sa-track);margin-top:auto;overflow:hidden}
 .sa-tile .sa-tv,.sa-tile .sa-ts{margin-bottom:.1rem}
 .sa-hasbar .sa-tv{margin-bottom:.55rem}
@@ -3171,27 +3180,27 @@ html{-webkit-text-size-adjust:100%}
 button,summary,[role="tab"]{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .sa-tiles.sa-three{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:0 0 .4rem}
 .sa-tiles.sa-three .sa-tile:last-child:nth-child(odd){grid-column:auto}
-.sa-live .sa-tile{padding:8px 9px}
-.sa-live .sa-tl{font-size:.72rem}
-.sa-live .sa-tv{font-size:1.12rem;line-height:1.35rem}
-.sa-live .sa-tv small{font-size:.7rem;font-weight:500;opacity:.66;margin-left:.12rem}
-.sa-live .sa-tile.sa-long .sa-tv{font-size:.95rem}
-.sa-live .sa-tile.sa-xlong .sa-tv{font-size:.82rem}
-.sa-live .sa-ts{font-size:.72rem}
-.sa-lst{font-size:.86rem;line-height:1.3}
-.sa-lst2{font-size:.78rem;line-height:1.3;opacity:.72;margin-top:.1rem}
-.sa-chip{display:inline-block;max-width:100%;font-size:.76rem;line-height:1.3;padding:.2rem .65rem;border-radius:999px;border:1px solid var(--sa-line);background:var(--sa-fill);opacity:.85;margin:-.45rem 0 0;overflow-wrap:anywhere}
+.sa-live .sa-tiles.sa-three{grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.2fr)}
+.sa-live .sa-tile{padding:8px 8px}
+.sa-live .sa-tl{font-size:clamp(.74rem,3.3vw,.86rem);font-weight:600;opacity:.8}
+.sa-live .sa-tv{font-size:clamp(1rem,5.2vw,1.45rem);line-height:1.25}
+.sa-live .sa-tv small{font-size:.72rem;font-weight:500;opacity:.75;margin-left:.12rem}
+.sa-live .sa-tile.sa-long .sa-tv{font-size:clamp(.9rem,4.4vw,1.25rem)}
+.sa-live .sa-tile.sa-xlong .sa-tv{font-size:clamp(.8rem,3.6vw,1.05rem)}
+.sa-live .sa-ts{font-size:clamp(.74rem,3.3vw,.86rem);opacity:.8}
+.sa-lst{font-size:clamp(.86rem,3.6vw,.95rem);line-height:1.35;text-wrap:balance}
+.sa-lst2{font-size:clamp(.8rem,3.3vw,.88rem);line-height:1.35;opacity:.85;margin-top:.1rem;text-wrap:balance}
+.sa-chip{display:inline-block;max-width:100%;font-size:.84rem;line-height:1.3;padding:.2rem .65rem;border-radius:14px;border:1px solid var(--sa-line);background:var(--sa-fill);opacity:.9;margin:-.45rem 0 0;overflow-wrap:anywhere}
 .sa-chip.sa-on{border-color:#14a392;background:rgba(20,163,146,.14);opacity:1}
-[data-testid="stElementContainer"]:has(.sa-live){position:sticky;top:3.4rem;z-index:60;padding:6px 0 4px;background:var(--background-color,rgba(127,127,127,.05));-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
-@media (prefers-color-scheme:dark){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#0e1117)}}
-@media (prefers-color-scheme:light){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#fff)}}
+[data-testid="stElementContainer"]:has(.sa-live){position:sticky;top:3.4rem;z-index:60;padding:6px 0 4px;border-bottom:1px solid var(--sa-line)}
 @media (max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]){flex-wrap:wrap!important;gap:.5rem!important}[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"],[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="column"]{min-width:calc(50% - .5rem)!important;flex:1 1 calc(50% - .5rem)!important}}
-.sa-rng .sa-tile{padding:8px 9px}
-.sa-rng .sa-tl{font-size:.72rem}
-.sa-rng .sa-tv{font-size:1.05rem;line-height:1.3rem}
-.sa-rng .sa-tile.sa-long .sa-tv{font-size:.92rem}
-.sa-rng .sa-tile.sa-xlong .sa-tv{font-size:.8rem}
-.sa-rng .sa-ts{font-size:.72rem}
+.sa-rng .sa-tile{padding:10px 12px}
+.sa-rng .sa-tl{font-size:.88rem;font-weight:600;opacity:.8}
+.sa-rng .sa-tv{font-size:1.4rem;line-height:1.25}
+.sa-rng .sa-tile.sa-long .sa-tv{font-size:1.3rem}
+.sa-rng .sa-tile.sa-xlong .sa-tv{font-size:1.15rem}
+.sa-rng .sa-ts{font-size:.86rem;opacity:.8}
+@media (max-width:640px){.sa-rng .sa-tiles.sa-three{grid-template-columns:minmax(0,1fr);gap:8px}.sa-rng .sa-tile{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:12px;row-gap:2px;align-items:baseline}.sa-rng .sa-tl{grid-column:1;grid-row:1}.sa-rng .sa-tv{grid-column:2;grid-row:1;text-align:right;margin:0}.sa-rng .sa-ts{margin:0}}
 """
 
 RESULT_KINDS = ("strong", "mixed", "weak", "insufficient")
@@ -3215,8 +3224,40 @@ def show_html(block):
     st.markdown(block, unsafe_allow_html=True)
 
 
+# The pinned strip must have a background of its own (what scrolls under it must not show through), and a text colour that suits that
+# background. They are therefore always set together, on the strip and on the sticky box around it. Each pair is Streamlit's own
+# page background and text colour for that theme. The page is drawn light unless Streamlit reports otherwise: this app's
+# .streamlit/config.toml sets theme options without a base, which gives the light theme.
+STRIP_COLORS = {"light": ("#ffffff", "#31333f"), "dark": ("#0e1117", "#fafafa")}      # theme -> (background, text)
+FALLBACK_THEME = "light"
+
+
+def host_theme():
+    """'light' or 'dark': the theme the page is drawn in, as Streamlit reports it (st.context.theme.type, which only newer Streamlit
+    versions have). An older Streamlit, a run before the browser has said, any other answer or any error gives FALLBACK_THEME."""
+    try:
+        kind = st.context.theme.type
+    except Exception:  # noqa: BLE001 - an older Streamlit has no st.context.theme, and a newer one may not know the theme yet
+        return FALLBACK_THEME
+    return kind if isinstance(kind, str) and kind in STRIP_COLORS else FALLBACK_THEME
+
+
+def strip_css(theme=None):
+    """The rules that colour the pinned strip: the strip itself and the sticky box around it get the same background, and the strip
+    gets the text colour that goes with it. Any theme but 'light' and 'dark' is read as FALLBACK_THEME."""
+    pair = STRIP_COLORS.get(theme) if isinstance(theme, str) else None
+    bg, fg = pair or STRIP_COLORS[FALLBACK_THEME]
+    return (f".sa-live{{background:{bg};color:{fg}}}\n"
+            f'[data-testid="stElementContainer"]:has(.sa-live){{background:{bg}}}')
+
+
+def style_html(theme=None):
+    """The page's style sheet as one <style> block: STYLE, then the strip's colours for this theme (later rules win)."""
+    return f"<style>{STYLE}\n{strip_css(theme)}</style>"
+
+
 def show_style():
-    show_html(f"<style>{STYLE}</style>")
+    show_html(style_html(host_theme()))
 
 
 def brand_html():
@@ -5001,7 +5042,7 @@ def run_macro(cfg):
 
 
 def main():
-    show_html(f"<style>{STYLE}</style>{brand_html()}")
+    show_html(f"{style_html(host_theme())}{brand_html()}")
     seed_valuation()        # the valuation sliders live in the result's Valuation tab; their values are read from here
     cfg, clicked = controls()
     if clicked:
