@@ -73,6 +73,13 @@ Version 2.6 adds a Filing notes strip at the top of a US result. Display only: n
 Version 2.6.1 only moves the box for that contact email: it was the last box of the Context tab inside Settings, which was
 easy to miss on a phone, and is now the first thing inside Settings. Nothing else changes.
 
+Version 2.7 adds three views to the Valuation tab. Display only: no score, label, gate or entry price changes, and nothing new is fetched:
+  * What the price needs - the yearly growth at which the model's fair value would equal today's price, in the pinned strip next to
+                     the growth the model used, and in a sentence under the sliders. The growth cap does not apply to it.
+  * Bear, base and bull - three tiles: the growth the model used times 0.5, 1 and 1.5, and its exit P/E times 0.8, 1 and 1.2.
+  * Long-horizon what-if - a growth path of your own over 3, 5, 7 or 10 years and an exit P/E, with the fair value, the return a year
+                     and the growth in year 1 that today's price would need. It sits in a folded section.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -135,7 +142,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.6.1 (SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.7 (valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2509,8 +2516,8 @@ def scenario_view(m, fwd, base, at_default):
 
 
 def scenario_html(view):
-    """The pinned strip as one HTML block: three number tiles, where the price stands against the entry price, and the
-    model's return against the one required."""
+    """The pinned strip as one HTML block: three number tiles, where the price stands against the entry price, the model's
+    return against the one required and, when it is given, the growth the price needs."""
     tiles = "".join(
         f'<div class="sa-tile{" sa-xlong" if len(value) >= 10 else " sa-long" if len(value) >= 9 else ""}">'
         f'<div class="sa-tl">{h(label)}</div><div class="sa-tv">{h(value)}'
@@ -2519,7 +2526,8 @@ def scenario_html(view):
         for label, value, unit, sub in view["tiles"])
     return (f'<div class="sa-live"><div class="sa-tiles sa-three">{tiles}</div>'
             f'<div class="sa-lst">{h(view["who"])} <b>{h(view["where"])}</b></div>'
-            f'<div class="sa-lst2">{h(view["need"])}</div></div>')
+            f'<div class="sa-lst2">{h(view["need"])}</div>'
+            + (f'<div class="sa-lst2">{h(view["priced"])}</div>' if view.get("priced") else "") + "</div>")
 
 
 def chip_html(text, limiting=False):
@@ -2672,6 +2680,184 @@ def stress_tests(m, si, shock, reg_level="Not assessed", reg_note=""):
                            "You set this under Settings (Macro tab). The app cannot read new laws or rulings, so it does not score "
                            "regulation. Check filings and news for the company's sector and countries."))
     return rows
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5d. VALUATION VIEWS  (version 2.7: three more readings of the same model; display only)
+# ══════════════════════════════════════════════════════════════════════════════
+# They sit in the Valuation tab under the live panel and are worked out from the same settings the sliders hold. None of them
+# feeds a score, a label, a gate or the entry price, forward_model above is not touched, and they fetch nothing.
+PRICED_G_MAX = 1.0             # the search for the growth a price needs stops at 100% a year
+SPREAD_CASES = (("Bear", 0.5, 0.8), ("Base", 1.0, 1.0), ("Bull", 1.5, 1.2))   # name, growth x, exit P/E x
+LH_YEARS = (3, 5, 7, 10)       # the long-horizon what-if: the numbers of years you can pick
+LH_UI_DEFAULTS = {"lh_years": 5, "lh_g0": 25, "lh_gt": 8, "lh_pe": 20}
+LH_RANGES = {"lh_g0": (0, 80), "lh_gt": (0, 20), "lh_pe": (8, 45)}
+
+
+def two_year_case(m, cfg, g, pe_x=1.0):
+    """forward_model's two-year path for a chosen growth rate g, with no cap on g (the caller decides what g is). pe_x scales
+    the exit P/E, and the result stays inside the stock's own P/E and the Maximum exit P/E, so a scale above 1 only lifts a
+    multiple that the PEG rule was holding down. With the model's own growth and pe_x = 1 it gives forward_model's numbers."""
+    eps0, price = m["eps_ttm"], m["price"]
+    floor = cfg.get("min_pe", MIN_PE)
+    pe_peg = min(cfg["max_pe"], max(floor, cfg["target_peg"] * g * 100))
+    top = min(cfg["max_pe"], m["pe_ttm"]) if m["pe_ttm"] else cfg["max_pe"]
+    mult = min((min(m["pe_ttm"], pe_peg) if m["pe_ttm"] else pe_peg) * pe_x, top)
+    eps1 = eps0 * (1 + g)
+    eps2 = eps1 * (1 + g * EPS_GROWTH_FADE)
+    p2 = eps2 * mult
+    fair = p2 / (1 + cfg["req_return"]) ** 2
+    return {"g": g, "mult": mult, "eps": [eps0, eps1, eps2], "p2": p2, "fair": fair, "entry": fair * (1 - cfg["mos"]),
+            "implied": (p2 / price) ** 0.5 - 1}
+
+
+def solve_growth(fair_at, price):
+    """The smallest growth between 0 and PRICED_G_MAX at which fair_at(g) reaches price, for a fair_at that never falls as g
+    rises -> {"status": 'found', 'g': the growth} or {"status": 'covered' (met with no growth at all) or 'above' (not met even
+    at PRICED_G_MAX), 'g': None}."""
+    if fair_at(0.0) >= price:
+        return {"status": "covered", "g": None}
+    if fair_at(PRICED_G_MAX) < price:
+        return {"status": "above", "g": None}
+    lo, hi = 0.0, PRICED_G_MAX
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if fair_at(mid) < price:
+            lo = mid
+        else:
+            hi = mid
+    return {"status": "found", "g": (lo + hi) / 2}
+
+
+def priced_in_growth(m, cfg):
+    """The yearly growth the two-year model needs for today's price to be its fair value, which is the growth at which its
+    return equals the required return. The multiple rules are the model's own and the growth cap does not apply."""
+    return solve_growth(lambda g: two_year_case(m, cfg, g)["fair"], m["price"])
+
+
+def priced_line(m, cfg, fwd):
+    """The one line in the pinned strip: the growth the price needs against the growth the model used."""
+    used = f"{fwd['g'] * 100:.1f}%"
+    got = priced_in_growth(m, cfg)
+    if got["status"] == "found":
+        return f"Price needs about {got['g'] * 100:.1f}% growth a year; model used {used}"
+    if got["status"] == "above":
+        return f"Price needs over {PRICED_G_MAX * 100:.0f}% growth a year; model used {used}"
+    return f"Price is met even with no growth; model used {used}"
+
+
+def priced_note(m, cfg, fwd):
+    """The sentence under the sliders that says the same thing in full."""
+    got = priced_in_growth(m, cfg)
+    used = f"{fwd['g'] * 100:.1f}%"
+    before = ("" if abs(fwd["g"] - fwd["g_raw"]) < 1e-12 else
+              f" ({fwd['g_raw'] * 100:.1f}% before the 0% floor)" if fwd["g_raw"] < 0 else
+              f" ({fwd['g_raw'] * 100:.1f}% before the cap)")
+    if got["status"] == "found":
+        return (f"What the price needs: about {got['g'] * 100:.1f}% growth a year, against the {used} the model used{before}. "
+                f"At that growth the model's fair value equals today's price, so its return would be exactly the "
+                f"{fmt_rate(cfg['req_return'])} a year you require. The growth cap does not apply to this figure and the exit "
+                "P/E keeps to the same limits, so a number above the cap is what the price asks you to believe.")
+    if got["status"] == "above":
+        return (f"What the price needs: more than {PRICED_G_MAX * 100:.0f}% growth a year. At that rate the model's fair value is "
+                f"still below today's price, with the exit P/E kept inside the stock's own P/E and the Maximum exit P/E. "
+                f"The model used {used}{before}.")
+    return (f"What the price needs: no growth at all. With earnings flat the model's fair value is already at or above today's "
+            f"price. The model used {used}{before}.")
+
+
+def spread_cases(m, cfg, fwd):
+    """Bear, base and bull: the growth the model used scaled by each case's growth factor and its exit P/E by the case's
+    P/E factor. The base case is the model as set."""
+    return [dict(two_year_case(m, cfg, fwd["g"] * gx, px), name=name, g_x=gx, pe_x=px) for name, gx, px in SPREAD_CASES]
+
+
+def spread_note():
+    """What the three cases are, worked out from SPREAD_CASES so that the words cannot drift from the numbers."""
+    (_, bear_g, bear_p), _, (_, bull_g, bull_p) = SPREAD_CASES
+    return (f"Bear: growth x {bear_g:g} and exit P/E x {bear_p:g}. Bull: growth x {bull_g:g} and exit P/E x {bull_p:g}, but never "
+            "above the stock's own P/E or the Maximum exit P/E, so a stock already at one of those limits gains only from the "
+            "growth. Both scale the growth the model used, so the bull case can go past the growth cap. They are "
+            "illustrations of what you would have to believe, not forecasts.")
+
+
+def rng_tiles_html(tiles):
+    """Three tiles in a row, each a label, a value and some small lines under it, as one clean line of HTML. It is not the
+    pinned strip: it never carries the class that pins."""
+    out = []
+    for label, value, lines in tiles:
+        klass = " sa-xlong" if len(value) >= 10 else " sa-long" if len(value) >= 9 else ""
+        out.append(f'<div class="sa-tile{klass}"><div class="sa-tl">{h(label)}</div><div class="sa-tv">{h(value)}</div>'
+                   + "".join(f'<div class="sa-ts">{h(x)}</div>' for x in lines) + "</div>")
+    return f'<div class="sa-rng"><div class="sa-tiles sa-three">{"".join(out)}</div></div>'
+
+
+def spread_html(cases, sym):
+    """Bear, base and bull as three tiles: the fair value, then the entry price, the return a year and the two assumptions."""
+    return rng_tiles_html([
+        (f"{c['name']} fair value", fmt_price(c["fair"], sym),
+         [f"entry {fmt_price(c['entry'], sym)}", f"return {fmt_ret(c['implied'])}/yr", f"growth {c['g'] * 100:.1f}%",
+          f"exit P/E {c['mult']:.1f}x"]) for c in cases])
+
+
+def lh_settings(ui):
+    """The what-if's four inputs as the model reads them: years, year-1 growth and last-year growth as fractions, and the exit
+    P/E. Anything missing, non-numeric or outside its slider's range falls back to the default or to the nearest end."""
+    def num(key):
+        lo, hi = LH_RANGES[key]
+        try:
+            v = float(ui.get(key, LH_UI_DEFAULTS[key]))
+        except (TypeError, ValueError, OverflowError):
+            v = float(LH_UI_DEFAULTS[key])
+        if not math.isfinite(v):
+            v = float(LH_UI_DEFAULTS[key])
+        return min(max(round(v), lo), hi)
+
+    asked = ui.get("lh_years")
+    years = next((y for y in LH_YEARS if isinstance(asked, (int, float)) and not isinstance(asked, bool) and y == asked),
+                 LH_UI_DEFAULTS["lh_years"])
+    return {"years": years, "g0": num("lh_g0") / 100, "gt": num("lh_gt") / 100, "pe": float(num("lh_pe"))}
+
+
+def horizon_case(m, cfg, years, g0, gt, pe):
+    """Earnings per share grow by g0 in year 1, then by a rate that moves in a straight line to gt in the last year. After
+    `years` years the shares are priced at pe times EPS, and that price is brought back at the required return."""
+    path = [m["eps_ttm"]]
+    for t in range(1, years + 1):
+        path.append(path[-1] * (1 + g0 + (gt - g0) * (t - 1) / max(years - 1, 1)))
+    p_end = path[-1] * pe
+    fair = p_end / (1 + cfg["req_return"]) ** years
+    return {"years": years, "g0": g0, "gt": gt, "pe": pe, "eps": path, "p_end": p_end, "fair": fair,
+            "entry": fair * (1 - cfg["mos"]), "implied": (p_end / m["price"]) ** (1.0 / years) - 1}
+
+
+def horizon_needed_growth(m, cfg, years, gt, pe):
+    """The growth in year 1 that makes the what-if's fair value equal today's price, the other inputs held."""
+    return solve_growth(lambda g: horizon_case(m, cfg, years, g, gt, pe)["fair"], m["price"])
+
+
+def horizon_notes(m, fwd, cfg, case, need):
+    """The lines under the what-if's three tiles."""
+    s, t = m["sym"], m.get("ticker") or "this stock"
+    years = case["years"]
+    lines = [f"Earnings per share go from {fmt_price(case['eps'][0], s)} to {fmt_price(case['eps'][-1], s)} in {years} years: "
+             f"{case['g0'] * 100:.0f}% growth in year 1, in a straight line to {case['gt'] * 100:.0f}% in year {years}. At "
+             f"{case['pe']:.0f}x that is {fmt_price(case['p_end'], s)} a share, brought back at your "
+             f"{fmt_rate(cfg['req_return'])} required return."]
+    if need["status"] == "found":
+        lines.append(f"What the price needs: with the same last-year growth and exit P/E, about {need['g'] * 100:.1f}% growth in "
+                     f"year 1 would make the fair value equal today's price (you set {case['g0'] * 100:.0f}%).")
+    elif need["status"] == "above":
+        lines.append(f"What the price needs: more than {PRICED_G_MAX * 100:.0f}% growth in year 1, with the same last-year "
+                     "growth and exit P/E.")
+    else:
+        lines.append("What the price needs: no growth at all in year 1, with the same last-year growth and exit P/E.")
+    pe_now = m.get("pe_ttm")
+    if pe_now and case["pe"] > pe_now:
+        lines.append(f"This case assumes the P/E rises to {case['pe']:.0f}x from today's {pe_now:.1f}x. The model itself never lets it rise.")
+    lines.append(f"For reference, {t} grew revenue {fmt_pct(m.get('rev_cagr'))} and profit {fmt_pct(m.get('ni_cagr'))} a year in "
+                 f"the past, and the two-year model used {fwd['g'] * 100:.1f}%.")
+    return lines
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2959,6 +3145,12 @@ button,summary,[role="tab"]{touch-action:manipulation;-webkit-tap-highlight-colo
 @media (prefers-color-scheme:dark){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#0e1117)}}
 @media (prefers-color-scheme:light){[data-testid="stElementContainer"]:has(.sa-live){background:var(--background-color,#fff)}}
 @media (max-width:640px){[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]){flex-wrap:wrap!important;gap:.5rem!important}[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="stColumn"],[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"])>[data-testid="column"]{min-width:calc(50% - .5rem)!important;flex:1 1 calc(50% - .5rem)!important}}
+.sa-rng .sa-tile{padding:8px 9px}
+.sa-rng .sa-tl{font-size:.72rem}
+.sa-rng .sa-tv{font-size:1.05rem;line-height:1.3rem}
+.sa-rng .sa-tile.sa-long .sa-tv{font-size:.92rem}
+.sa-rng .sa-tile.sa-xlong .sa-tv{font-size:.8rem}
+.sa-rng .sa-ts{font-size:.72rem}
 """
 
 RESULT_KINDS = ("strong", "mixed", "weak", "insufficient")
@@ -3223,7 +3415,12 @@ def show_scenario(m, fwd, fcfg, rates=None):
     if rates["r_linked"]:       # a linked required return is not what the slider says, so ask the slider itself
         held["req_return"] = valuation_values()["req_return"]
     at_default = at_defaults(held)
-    show_html(scenario_html(scenario_view(m, fwd, default_scenario(m, fcfg, rates), at_default)))
+    view = scenario_view(m, fwd, default_scenario(m, fcfg, rates), at_default)
+    try:
+        view["priced"] = priced_line(m, fcfg, fwd)
+    except Exception:  # noqa: BLE001 - an extra line must never stop the panel
+        pass
+    show_html(scenario_html(view))
     st.caption("Move a slider and the three numbers above change when you let go. There is nothing to run again.")
     st.slider("Margin of safety", 5, 50, step=5, key="val_mos", format="%d%%",
               help="How far below fair value the entry price sits. Higher = a lower entry price. It never changes fair "
@@ -3254,6 +3451,44 @@ def show_scenario(m, fwd, fcfg, rates=None):
     st.button("Reset to defaults", key="val_reset", on_click=reset_valuation, disabled=at_default)
 
 
+def seed_horizon():
+    """Give every what-if input its default before it is first drawn."""
+    for key, default in LH_UI_DEFAULTS.items():
+        st.session_state.setdefault(key, default)
+
+
+def show_horizon(m, fwd, fcfg):
+    """The long-horizon what-if: four inputs of your own and what they give. The model's own numbers are not touched."""
+    seed_horizon()
+    s = m["sym"]
+    st.caption("For a company you expect to keep growing fast. You choose how fast, for how long and what the shares will trade "
+               "at in the end. Nothing here changes the entry price or any score.")
+    years = st.radio("Years ahead", list(LH_YEARS), horizontal=True, key="lh_years")
+    g0 = st.slider("Growth in year 1", 0, 80, step=1, key="lh_g0", format="%d%%")
+    gt = st.slider("Growth in the last year", 0, 20, step=1, key="lh_gt", format="%d%%")
+    pe = st.slider("Exit P/E after those years", 8, 45, step=1, key="lh_pe", format="%dx")
+    ui = lh_settings({"lh_years": years, "lh_g0": g0, "lh_gt": gt, "lh_pe": pe})
+    case = horizon_case(m, fcfg, ui["years"], ui["g0"], ui["gt"], ui["pe"])
+    need = horizon_needed_growth(m, fcfg, ui["years"], ui["gt"], ui["pe"])
+    show_html(rng_tiles_html([
+        ("Fair value today", fmt_price(case["fair"], s), [f"price now {fmt_price(m['price'], s)}"]),
+        ("Entry price", fmt_price(case["entry"], s), [f"{fcfg['mos'] * 100:.0f}% margin of safety"]),
+        ("Return a year", fmt_ret(case["implied"]), [f"to year {case['years']}"])]))
+    for line in horizon_notes(m, fwd, fcfg, case, need):
+        st.caption(esc(line))
+
+
+def show_views(m, fwd, fcfg):
+    """The three valuation views under the live panel: what the price needs, bear/base/bull, and the long-horizon what-if."""
+    show_html('<div class="sa-h">What the price needs</div>')
+    st.caption(esc(priced_note(m, fcfg, fwd)))
+    show_html('<div class="sa-h">Bear, base and bull</div>')
+    show_html(spread_html(spread_cases(m, fcfg, fwd), m["sym"]))
+    st.caption(esc(spread_note()))
+    with st.expander("Long-horizon what-if (for fast growers)"):
+        show_horizon(m, fwd, fcfg)
+
+
 def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
     if fwd is None:
         say("info", msg)
@@ -3277,6 +3512,10 @@ def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
         f"Entry price = fair value less the margin of safety. Implied return is the price return only (dividends "
         f"excluded), if the year-2 price is reached. Analyst consensus target, for reference only and never used: "
         f"{fmt_price(m['analyst_target'], s)}."))
+    try:
+        show_views(m, fwd, cfg)
+    except Exception as exc:  # noqa: BLE001 - an optional extra must never stop the Valuation tab
+        say("info", f"The extra valuation views could not be built ({type(exc).__name__}). The numbers above are unaffected.")
     df = pd.DataFrame({
         "Period": ["Today (TTM)", "Year 1", "Year 2"],
         "EPS": [fmt_price(x, s) for x in fwd["eps"]],
@@ -4734,6 +4973,14 @@ def main():
             "margin of safety only moves the entry price: fair value and the implied return do not depend on it, and "
             "the implied return does not depend on the required return either. The model gives no premium for quality, "
             "because the exit multiple never exceeds today's.\n"
+            "- **Valuation views (inside the Valuation tab):** three more readings of the same two-year model and the same "
+            "sliders. What the price needs is the yearly growth at which the model's fair value would equal today's price, "
+            "so that its return equals your required return. The growth cap does not apply to it, because a figure above the "
+            "cap is the point: it is what the price asks you to believe. Bear, base and bull scale the growth the model used "
+            "and its exit P/E, and the bull case still stays inside the stock's own P/E and the Maximum exit P/E. The "
+            "long-horizon what-if takes a growth path, a number of years and an exit P/E that you choose. They are "
+            "illustrations, not forecasts or targets, they use no data beyond what the valuation already uses, and they "
+            "never change a score, a label, a gate or the entry price.\n"
             "- **Macro overlay (optional, off by default):** the rate links change only the required return and the "
             "exit-multiple floor inside the illustrative forward valuation, never a pillar score. The stress tests and "
             "the macro backdrop are information only, and regulation is a flag you set yourself. The caution rules and "
