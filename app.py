@@ -94,6 +94,15 @@ theme Streamlit reports for the page (st.context.theme.type, in newer Streamlit 
 numbers and notes in the tiles, the bear/base/bull tiles and the grey notes under the sliders are larger. Display only: no number,
 score, label, gate or entry price changes.
 
+Version 2.8 adds a look-back to the Valuation tab. Display only: no number in the model, no score, label, gate or entry price changes:
+  * Look-back      - in a folded panel under the bear/base/bull tiles, one company's own track record. For each of the last few fiscal
+                     year-ends (Yahoo's annual statements hold about four years) it takes that day's closing price and that year's EPS, shows
+                     the P/E then and the P/E of the same price on the EPS that came one and two years later, and sets the growth the model
+                     would have needed at that price, with your current settings, beside the growth the EPS delivered. It is hindsight on
+                     one company, not a forecast. It asks Yahoo for the daily price history only when the box in its panel is ticked. Old
+                     per-share figures are put on today's share count by judging, from net income and EPS, which count Yahoo's figure is on;
+                     where that cannot be told (or the share count, price or EPS is missing) the year says it can't be checked.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -156,7 +165,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.7.2 (the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.8.0 (a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2909,6 +2918,328 @@ def horizon_notes(m, fwd, cfg, case, need):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 5e. LOOK-BACK  (version 2.8: one company's own track record, in hindsight; display only)
+# ══════════════════════════════════════════════════════════════════════════════
+# For each of the last few fiscal year-ends it sets what the price needed then (the two-year model, with your settings, applied to that year-end's
+# price and that year's EPS) beside what the earnings did over the next one or two years, and shows the P/E of that old price on the EPS that
+# came later. It is hindsight on one company. Nothing in it feeds a score, a label, a gate or the entry price, forward_model above is not
+# touched, and the only new request is Yahoo's daily price history, which is made only when the box in the panel is ticked.
+LB_PERIOD = "10y"              # price history asked for: Yahoo's annual statements go back about four years, so this is more than enough
+LB_PRICE_SLACK_DAYS = 10       # a year-end price is the last close up to this many days before the period end (it may fall on a weekend)
+LB_MAX_ROWS = 3                # year-ends shown: the latest ones that have a later year to look at
+LB_BIG_SPLIT = math.log(1.8)   # a split must move the share count by at least this much (natural log) before the numbers can tell
+                               # whether Yahoo's old EPS already allows for it
+LB_TINY_SPLIT = math.log(1.1)  # a split that moves the share count by less than this (a 5% stock dividend, say) is ignored
+LB_BASIS_TOL = 0.35            # how far the share count that net income / EPS implies may sit from either reading (natural log) before the
+                               # answer is "cannot tell"
+LB_BASIS_MARGIN = 0.10         # and the nearer reading must be nearer than the other by at least this much (natural log), or it is "cannot tell"
+LB_VERDICT_PP = 0.03           # growth within this many percentage points of what the price needed counts as "about as fast"
+LB_EPS_ROWS = ("Diluted EPS", "Basic EPS")
+LB_NI_ROWS = ("Diluted NI Availto Com Stockholders", "Net Income Common Stockholders", "Net Income")
+LB_ASK = "Load the look-back (asks Yahoo once more, for the price history)"
+LB_INTRO = ("One company's own track record, in hindsight. For each recent year-end it shows the P/E then, the same price on the EPS that "
+            "came one and two years later, and the growth the model needed at that price against the growth that came. It is not a "
+            "forecast and it changes no score or entry price.")
+LB_HOW = ("How to read it: the first P/E is that year-end's price on that year's EPS. The second is the same price on the EPS that came "
+          "later: a big fall means the earnings grew into the price, and a small fall or a rise means they did not. Needed is what the "
+          "model asks of EPS growth at that price, with your current settings, as a yearly average over the years compared. The model never "
+          "lets the P/E expand and holds it to your Maximum exit P/E, so it asks a lot of a stock that was expensive.")
+LB_LIMITS = ("Prices are the last close of each fiscal year, with dividends not added back. EPS is Yahoo's annual diluted EPS, one-off gains "
+             "and losses included. Yahoo's free data holds only about four years of annual figures, so it cannot look back further. A stock "
+             "split can throw old per-share figures off: where the app cannot tell which share count they are on, it says it can't check.")
+LB_SMALL = "A few year-ends are a small sample, and one company's past says nothing certain about what comes next."
+
+
+def _yahoo_prices_and_splits(symbol, period):
+    """Daily closes and stock splits of a Yahoo symbol -> {"closes": [(date, close)], "splits": [(date, ratio)]}, oldest first. The closes
+    are adjusted for splits and not for dividends (auto_adjust=False), and a ratio is shares after per share before (a 4-for-1 split is 4,
+    a 1-for-10 reverse split is 0.1). Raises DataError when there are no closes."""
+    hist = yf.Ticker(symbol).history(period=period, auto_adjust=False)
+    if not isinstance(hist, pd.DataFrame) or hist.empty or "Close" not in hist.columns:
+        raise DataError(f"Yahoo returned no price history for {symbol}.")
+    closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+    pts = [(pd.Timestamp(idx).strftime("%Y-%m-%d"), float(v)) for idx, v in closes.items() if math.isfinite(v) and v > 0]
+    if not pts:
+        raise DataError(f"Yahoo returned no usable closes for {symbol}.")
+    splits = []
+    if "Stock Splits" in hist.columns:
+        raw = pd.to_numeric(hist["Stock Splits"], errors="coerce").dropna()
+        splits = [(pd.Timestamp(idx).strftime("%Y-%m-%d"), float(v)) for idx, v in raw.items() if math.isfinite(v) and v > 0 and v != 1.0]
+    return {"closes": pts, "splits": splits}
+
+
+@st.cache_data(ttl=CTX_TTL, max_entries=16, show_spinner=False)
+def fetch_lookback_history(symbol: str) -> dict:
+    """Ten years of daily closes and the stock splits for the look-back. Raises, and so is not cached, when Yahoo has nothing."""
+    return _yahoo_prices_and_splits(symbol, LB_PERIOD)
+
+
+def lookback_source(snap, m):
+    """What the look-back needs from the snapshot, as plain numbers, with nothing fetched: each annual period's EPS and net income by period
+    end, and today's share count (Yahoo's own, else market cap over price). None when the statements have no annual EPS at all."""
+    inc, info = snap.get("income"), snap.get("info") or {}
+    eps = _by_day(inc, *LB_EPS_ROWS)
+    if not eps:
+        return None
+    shares = next((v for v in (num(info.get(k)) for k in ("sharesOutstanding", "impliedSharesOutstanding")) if v and v > 0), None)
+    if shares is None and m.get("market_cap") and m.get("price"):
+        shares = m["market_cap"] / m["price"]
+    return {"eps": eps, "ni": _by_day(inc, *LB_NI_ROWS), "shares": shares}
+
+
+def split_factor(splits, day):
+    """How many of today's shares one share of `day` became, from the splits after that day (a 4-for-1 split is 4, a 1-for-10 reverse
+    split is 0.1); 1.0 when there were none."""
+    f = 1.0
+    for d, ratio in splits:
+        if d > day and isinstance(ratio, (int, float)) and math.isfinite(ratio) and ratio > 0:
+            f *= ratio
+    return f
+
+
+def split_text(factor):
+    """A split factor in words: 4.0 -> '4-for-1', 0.1 -> '1-for-10'."""
+    return f"{factor:g}-for-1" if factor >= 1 else f"1-for-{1 / factor:g}"
+
+
+def eps_basis(eps, ni, shares, factor):
+    """Which share count an old annual EPS from Yahoo is on, after a split of this factor since then: 'adjusted' (today's count: Yahoo
+    has already allowed for the split) or 'reported' (the count of that day, so it has to be divided by the factor). The judge is the
+    share count that net income / EPS implies. It matches today's count when the EPS is adjusted, and today's count divided by the factor
+    when it is not. None when there is no net income or share count to judge by, when the split is too small for the two readings to be
+    told apart, when the implied count fits neither, or when it sits too near the middle between them for either to be trusted."""
+    if not (eps and ni and shares and factor) or eps <= 0 or ni <= 0 or shares <= 0 or factor <= 0:
+        return None
+    if abs(math.log(factor)) < LB_BIG_SPLIT:
+        return None
+    q = ni / eps / shares
+    if not (math.isfinite(q) and q > 0 and math.isfinite(q * factor) and q * factor > 0):
+        return None
+    near_adjusted, near_reported = abs(math.log(q)), abs(math.log(q * factor))
+    if min(near_adjusted, near_reported) > LB_BASIS_TOL or abs(near_adjusted - near_reported) < LB_BASIS_MARGIN:
+        return None
+    return "adjusted" if near_adjusted < near_reported else "reported"
+
+
+def lookback_eps(src, splits):
+    """Each annual EPS of the source on today's share count -> {period end: {"eps", "how", "why", "factor"}}. "how" is 'plain' (no split of
+    note came after the period end, or the EPS is a loss, which is a loss on any share count), 'adjusted' (Yahoo has already put it on
+    today's count) or 'reported' (it was per the shares of the day, so it is divided by the split factor). When a split came and the numbers
+    cannot say which, "eps" is None and "why" says so."""
+    out = {}
+    for day, eps in sorted(src["eps"].items()):
+        f = split_factor(splits, day)
+        cell = {"eps": None, "how": None, "why": "", "factor": f}
+        if eps <= 0:
+            cell.update(eps=eps, how="plain")
+        elif not 1e-9 < f < 1e9:
+            cell["why"] = "Yahoo's stock-split history for this company is not usable, so older per-share figures cannot be put on today's share count."
+        elif abs(math.log(f)) < LB_TINY_SPLIT:
+            cell.update(eps=eps, how="plain")
+        else:
+            how = eps_basis(eps, src["ni"].get(day), src.get("shares"), f)
+            if how == "adjusted":
+                cell.update(eps=eps, how=how)
+            elif how == "reported":
+                cell.update(eps=eps / f, how=how)
+            else:
+                cell["why"] = (f"A {split_text(f)} stock split came after that year, and Yahoo's older per-share figures could not be put "
+                               "on today's share count with confidence.")
+        out[day] = cell
+    return out
+
+
+def next_year(days, day):
+    """The period end about a year after `day`, or None. A missing year is never bridged."""
+    later = [x for x in days if x > day]
+    if not later:
+        return None
+    n = min(later)
+    return n if ALLOC_GAP_DAYS[0] <= _days_between(day, n) <= ALLOC_GAP_DAYS[1] else None
+
+
+def price_on(closes_by_day, day, slack=LB_PRICE_SLACK_DAYS):
+    """(date, close) of the last close on `day` or up to `slack` days before it, or None when there is none."""
+    t = datetime.fromisoformat(day)
+    for k in range(slack + 1):
+        d = (t - timedelta(days=k)).strftime("%Y-%m-%d")
+        if d in closes_by_day:
+            return d, closes_by_day[d]
+    return None
+
+
+def needed_average(g, years):
+    """The yearly growth the model's own EPS path averages over `years` years (1 or 2) when its first-year growth is g."""
+    return g if years == 1 else ((1 + g) * (1 + EPS_GROWTH_FADE * g)) ** 0.5 - 1
+
+
+def lookback_verdict(got, need):
+    """'ahead', 'close' or 'behind': the yearly growth that came against the yearly growth the price needed."""
+    diff = got - need
+    return "ahead" if diff >= LB_VERDICT_PP else "behind" if diff <= -LB_VERDICT_PP else "close"
+
+
+def _month_year(day):
+    """'2023-12-31' -> 'Dec 2023'."""
+    return datetime.fromisoformat(day).strftime("%b %Y")
+
+
+def _lookback_row(m, cfg, d, eps, days, by_day):
+    """One year-end of the look-back: the price and EPS then, the P/E on the EPS one and two years later, what the price needed and what came."""
+    row = {"day": d, "label": f"Year to {_month_year(d)}", "skip": "", "later": []}
+    here = eps[d]
+    if here["eps"] is None:
+        row["skip"] = here["why"]
+        return row
+    if here["eps"] <= 0:
+        row["skip"] = "EPS was zero or negative that year, so there is no P/E to look back on."
+        return row
+    got = price_on(by_day, d)
+    if got is None:
+        row["skip"] = "Yahoo's price history does not reach back to that year-end."
+        return row
+    price_day, price = got
+    e0 = here["eps"]
+    pe = price / e0
+    row.update(price_day=price_day, price=price, eps=e0, pe=pe, how=here["how"])
+    d1 = next_year(days, d)
+    d2 = next_year(days, d1) if d1 else None
+    for years, dn in ((1, d1), (2, d2)):
+        if dn is None:
+            continue
+        cell = eps[dn]
+        e = cell["eps"]
+        row["later"].append({"years": years, "day": dn, "eps": e, "pe": price / e if (e is not None and e > 0) else None,
+                             "how": cell["how"]})
+    usable = [x for x in row["later"] if x["eps"] is not None]
+    if usable:
+        far = usable[-1]                               # the farthest later year that has a figure
+        n = far["years"]
+        need = priced_in_growth({"eps_ttm": e0, "price": price, "pe_ttm": pe}, cfg)
+        g_need = need["g"] if need["status"] == "found" else 0.0 if need["status"] == "covered" else PRICED_G_MAX
+        need_avg = needed_average(g_need, n)
+        if far["eps"] > 0:
+            grew = (far["eps"] / e0) ** (1.0 / n) - 1
+            verdict = lookback_verdict(grew, need_avg)
+        else:
+            grew, verdict = None, "behind"             # the earnings turned into a loss
+        row.update(need={"status": need["status"], "avg": need_avg, "years": n}, got={"years": n, "g": grew}, verdict=verdict)
+    return row
+
+
+def lookback_rows(m, cfg, src, closes, splits):
+    """The look-back rows, oldest year-end first: every year-end with a following year of EPS, the latest LB_MAX_ROWS of them."""
+    eps = lookback_eps(src, splits)
+    days = sorted(eps)
+    by_day = dict(closes)
+    anchors = [d for d in days if next_year(days, d)]
+    return [_lookback_row(m, cfg, d, eps, days, by_day) for d in anchors[-LB_MAX_ROWS:]]
+
+
+def lookback_split_notes(rows, splits):
+    """One sentence when a stock split came after any year that was used, saying how the older EPS was put on today's share count."""
+    hows = set()
+    for r in rows:
+        hows.add(r.get("how"))
+        hows.update(x.get("how") for x in r.get("later", []))
+    if not hows & {"adjusted", "reported"}:
+        return []
+    first = min(r["day"] for r in rows)
+    seen = ", ".join(f"{split_text(ratio)} on {day}" for day, ratio in splits if day > first)
+    head = f"A stock split came after some of these years ({seen}). "
+    if "reported" in hows:
+        return [head + "Yahoo's older EPS for some years was per the shares of that day, so the app divided it by the split to bring it in line "
+                       "with the split-adjusted prices."]
+    return [head + "Yahoo's older EPS already allowed for it, which the app checked against today's share count, so the prices and the EPS "
+                   "are on one footing."]
+
+
+def collect_lookback(m, cfg, src, get_hist=None):
+    """Everything the look-back panel shows -> {"status", "rows", "counts", "notes", "error"}. status is 'ok'; 'mismatch' (price and
+    statements in different currencies, so a P/E would mix them); 'few' (no year-end has a following year of EPS); or 'no_history' (Yahoo
+    sent no usable price history, and "error" names what went wrong). get_hist(symbol) is the fetch, replaceable for testing."""
+    out = {"status": "ok", "rows": [], "counts": {"ahead": 0, "close": 0, "behind": 0}, "notes": [], "error": ""}
+    if m.get("currency_mismatch"):
+        out["status"] = "mismatch"
+        return out
+    days = sorted((src or {}).get("eps") or {})
+    if not [d for d in days if next_year(days, d)]:
+        out["status"] = "few"
+        return out
+    try:
+        hist = (get_hist or fetch_lookback_history)(m["ticker"])
+        closes, splits = hist["closes"], hist["splits"]
+    except Exception as exc:  # noqa: BLE001 - the price history is an extra: any failure just means no look-back this time
+        out.update(status="no_history", error=type(exc).__name__)
+        return out
+    out["rows"] = lookback_rows(m, cfg, src, closes, splits)
+    for r in out["rows"]:
+        if r.get("verdict"):
+            out["counts"][r["verdict"]] += 1
+    out["notes"] = lookback_split_notes(out["rows"], splits)
+    return out
+
+
+def _signed_price(v, sym):
+    """A price with the minus sign in front of the currency symbol."""
+    return ("-" if v < 0 else "") + fmt_price(abs(v), sym)
+
+
+def lookback_verdict_line(r):
+    """The sentence that sets what the price needed against what came, for a row that has a verdict."""
+    need, got = r["need"], r["got"]
+    unit = " a year" if need["years"] == 2 else ""
+    ask = ("no growth" if need["status"] == "covered" else
+           f"more than {need['avg'] * 100:.0f}%{unit}" if need["status"] == "above" else f"about {need['avg'] * 100:.0f}%{unit}")
+    span = "in the next year" if need["years"] == 1 else "over the next two years"
+    if got["g"] is None:
+        came = "EPS fell to a loss instead"
+    else:
+        came = (f"EPS {'grew' if got['g'] >= 0 else 'fell'} {abs(got['g']) * 100:.0f}%{unit}: "
+                + {"ahead": "faster than needed", "close": "about as fast as needed", "behind": "slower than needed"}[r["verdict"]])
+    return f"The price needed {ask} {span}. {came}."
+
+
+def lookback_tiles(rows, sym):
+    """The rows as tiles for rng_tiles_html: a label, a value (the P/E then and the P/E on the latest later EPS) and some small lines."""
+    tiles = []
+    for r in rows:
+        if r["skip"]:
+            tiles.append((r["label"], "can't check", [r["skip"]]))
+            continue
+        later_pe = [x["pe"] for x in r["later"] if x["pe"] is not None]
+        value = f"{r['pe']:.0f}x → {later_pe[-1]:.0f}x" if later_pe else f"{r['pe']:.0f}x"
+        lines = [f"Then: {fmt_price(r['price'], sym)} on EPS {fmt_price(r['eps'], sym)} = {r['pe']:.1f}x"]
+        for x in r["later"]:
+            when = "A year on" if x["years"] == 1 else "Two years on"
+            if x["eps"] is None:
+                lines.append(f"{when}: n/a (a stock split makes the older EPS unreliable)")
+            elif x["pe"] is None:
+                lines.append(f"{when}: EPS {_signed_price(x['eps'], sym)}, a loss, so no P/E")
+            else:
+                lines.append(f"{when}: EPS {fmt_price(x['eps'], sym)} = {x['pe']:.1f}x")
+        if r.get("verdict"):
+            lines.append(lookback_verdict_line(r))
+        tiles.append((r["label"], value, lines))
+    return tiles
+
+
+def lookback_counts_line(counts):
+    """How many of the checked year-ends came out ahead of, close to and behind what the price needed. Empty when none was checked."""
+    n = sum(counts.values())
+    if n == 0:
+        return ""
+    return (f"Of the {n} year-end{'' if n == 1 else 's'} checked, EPS grew faster than the price needed in {counts['ahead']}, "
+            f"about as fast in {counts['close']} and slower in {counts['behind']}.")
+
+
+def lookback_strip_html(rows, sym):
+    """The tiles as one strip inside the look-back's own wrapper (sa-lb): on a phone the style sheet lets every line of a card run the
+    card's full width, which the pinned strip (one short line a card) does not need."""
+    return f'<div class="sa-lb">{rng_tiles_html(lookback_tiles(rows, sym))}</div>'
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 6. VENTURE LENS
 # ══════════════════════════════════════════════════════════════════════════════
 def venture_inputs_from_snapshot(snap, nrr=None, tam=None):
@@ -3201,6 +3532,7 @@ button,summary,[role="tab"]{touch-action:manipulation;-webkit-tap-highlight-colo
 .sa-rng .sa-tile.sa-xlong .sa-tv{font-size:1.15rem}
 .sa-rng .sa-ts{font-size:.86rem;opacity:.8}
 @media (max-width:640px){.sa-rng .sa-tiles.sa-three{grid-template-columns:minmax(0,1fr);gap:8px}.sa-rng .sa-tile{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:12px;row-gap:2px;align-items:baseline}.sa-rng .sa-tl{grid-column:1;grid-row:1}.sa-rng .sa-tv{grid-column:2;grid-row:1;text-align:right;margin:0}.sa-rng .sa-ts{margin:0}}
+@media (max-width:640px){.sa-lb .sa-rng .sa-ts{grid-column:1/-1}}
 """
 
 RESULT_KINDS = ("strong", "mixed", "weak", "insufficient")
@@ -3561,6 +3893,43 @@ def show_horizon(m, fwd, fcfg):
         st.caption(esc(line))
 
 
+def show_lookback(m, fcfg):
+    """The look-back panel: what the price needed at each recent year-end against what the earnings did. It asks Yahoo for the price history
+    only when its box is ticked, and a failed request is not repeated on every slider release: it waits until the box is ticked again."""
+    st.caption(esc(LB_INTRO))
+    if not st.checkbox(LB_ASK, key="lb_on"):
+        st.session_state.pop("lb_failed", None)
+        return
+    src = m.get("lb_src")
+    if not src:
+        say("info", "Yahoo gave no annual earnings per share for this company, so there is nothing to look back on.")
+        return
+    if st.session_state.get("lb_failed") == m["ticker"]:
+        got = {"status": "no_history", "error": st.session_state.get("lb_error") or ""}
+    else:
+        with st.spinner("Fetching the price history..."):
+            got = collect_lookback(m, fcfg, src)
+        if got["status"] == "no_history":
+            st.session_state["lb_failed"], st.session_state["lb_error"] = m["ticker"], got["error"]
+    if got["status"] == "mismatch":
+        say("info", f"The price is in {m.get('currency')} but the statements are in {m.get('fin_currency')}, so a P/E would mix two "
+                    "currencies. The look-back is skipped.")
+    elif got["status"] == "few":
+        say("info", "Yahoo gave fewer than two years of annual EPS, so there is no year to look back on.")
+    elif got["status"] == "no_history":
+        say("info", f"Yahoo sent no usable price history just now ({got['error'] or 'no reason given'}), so the look-back cannot be built. "
+                    "Untick the box and tick it again later to try once more.")
+    else:
+        show_html(lookback_strip_html(got["rows"], m["sym"]))
+        line = lookback_counts_line(got["counts"])
+        if line:
+            st.caption(esc(f"{line} {LB_SMALL}"))
+        st.caption(esc(LB_HOW))
+        for note in got["notes"]:
+            st.caption(esc(note))
+        st.caption(esc(LB_LIMITS))
+
+
 def show_views(m, fwd, fcfg):
     """The three valuation views under the live panel: what the price needs, bear/base/bull, and the long-horizon what-if."""
     show_html('<div class="sa-h">What the price needs</div>')
@@ -3570,6 +3939,11 @@ def show_views(m, fwd, fcfg):
     st.caption(esc(spread_note()))
     with st.expander("Long-horizon what-if (for fast growers)"):
         show_horizon(m, fwd, fcfg)
+    with st.expander("Look-back: what the price needed then, and what came"):
+        try:
+            show_lookback(m, fcfg)
+        except Exception as exc:  # noqa: BLE001 - the look-back is an extra: it must never stop the other views
+            say("info", f"The look-back could not be built ({type(exc).__name__}). The numbers above are unaffected.")
 
 
 def eps_source_note(m):
@@ -4963,6 +5337,10 @@ def run_public(cfg):
         m["stress"] = stress_inputs(snap, m)
     except Exception:  # noqa: BLE001 - the stress tests are an optional extra: never let them stop the screen
         m["stress"] = None
+    try:
+        m["lb_src"] = lookback_source(snap, m)
+    except Exception:  # noqa: BLE001 - the look-back is an optional extra: never let it stop the screen
+        m["lb_src"] = None
     if cfg.get("show_context"):
         try:
             m["ctx_info"] = ctx_info(snap)
@@ -5106,6 +5484,15 @@ def main():
             "long-horizon what-if takes a growth path, a number of years and an exit P/E that you choose. They are "
             "illustrations, not forecasts or targets, they use no data beyond what the valuation already uses, and they "
             "never change a score, a label, a gate or the entry price.\n"
+            "- **Look-back (inside the Valuation tab, folded):** one company's own track record, in hindsight. For each of the "
+            "last few fiscal year-ends it takes that day's closing price and that year's EPS, shows the P/E then and the P/E of "
+            "the same price on the EPS that came one and two years later, and sets the growth the model would have needed at "
+            "that price, with your current settings, beside the growth the EPS delivered. It uses Yahoo's annual statements, "
+            "which hold only about four years, and the daily price history, which it asks for only when you tick its box. Old "
+            "per-share figures can be thrown off by stock splits: the app judges, from net income and EPS, which share count "
+            "Yahoo's figure is on, and shows can't check when it cannot tell. Profit includes one-off gains and losses. It "
+            "says what happened to this one company, not what will happen, and it never changes a score, a label, a gate or "
+            "the entry price.\n"
             "- **When Yahoo leaves out the earnings figure:** the valuation starts from Yahoo's trailing EPS. If that one field is "
             "missing, the app tries Yahoo's second EPS field, then the price divided by Yahoo's trailing P/E, then trailing net "
             "income divided by the share count, then the latest annual EPS, and the Valuation tab says which it used. A figure "
