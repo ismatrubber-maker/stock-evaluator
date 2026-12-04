@@ -103,6 +103,15 @@ Version 2.8 adds a look-back to the Valuation tab. Display only: no number in th
                      per-share figures are put on today's share count by judging, from net income and EPS, which count Yahoo's figure is on;
                      where that cannot be told (or the share count, price or EPS is missing) the year says it can't be checked.
 
+Version 2.8.1 fixes the look-back for a company whose annual EPS Yahoo does not send: it said "no annual earnings per share" for Nvidia,
+whose EPS Yahoo had also left out of its quote (the 2.7.1 case). When Yahoo sent fewer than two years of annual EPS, the look-back now
+works EPS out as net income (the income statement's, else the cash-flow statement's) over today's share count, which is on today's count
+by construction, so a stock split cannot throw it off, and says so on the panel. It ignores buybacks and new shares since, so the growth
+is approximate, and it is not used when the share count does not fit Yahoo's own trailing EPS (a second share class, an ADR ratio). When
+there is still nothing to look back on, the panel says what Yahoo's statements held and lacked, instead of one generic line. Yahoo's own
+EPS is used whenever it sent two years or more, so a company that worked before gives the same panel. Display only: no number in the
+model, no score, label, gate or entry price changes, and nothing new is requested from Yahoo.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -165,7 +174,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.8.0 (a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.8.1 (the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2936,6 +2945,10 @@ LB_BASIS_MARGIN = 0.10         # and the nearer reading must be nearer than the 
 LB_VERDICT_PP = 0.03           # growth within this many percentage points of what the price needed counts as "about as fast"
 LB_EPS_ROWS = ("Diluted EPS", "Basic EPS")
 LB_NI_ROWS = ("Diluted NI Availto Com Stockholders", "Net Income Common Stockholders", "Net Income")
+LB_CF_NI_ROWS = ("Net Income From Continuing Operations",)   # the cash-flow statement's own net income: a second place to find it
+LB_MIN_YEARS = 2               # fewer annual figures than this cannot be looked back on
+LB_SHARES_BAND = 2.0           # today's share count may be up to this many times above or below the count Yahoo's trailing EPS is on (trailing net
+                               # income over trailing EPS) before it is judged to be the wrong count and not used to work out an EPS
 LB_ASK = "Load the look-back (asks Yahoo once more, for the price history)"
 LB_INTRO = ("One company's own track record, in hindsight. For each recent year-end it shows the P/E then, the same price on the EPS that "
             "came one and two years later, and the growth the model needed at that price against the growth that came. It is not a "
@@ -2948,6 +2961,13 @@ LB_LIMITS = ("Prices are the last close of each fiscal year, with dividends not 
              "and losses included. Yahoo's free data holds only about four years of annual figures, so it cannot look back further. A stock "
              "split can throw old per-share figures off: where the app cannot tell which share count they are on, it says it can't check.")
 LB_SMALL = "A few year-ends are a small sample, and one company's past says nothing certain about what comes next."
+LB_DERIVED = ("Yahoo sent too little earnings-per-share history for this company (the look-back needs two years), so EPS here is net income "
+              "divided by today's share count. That ignores buybacks and new shares since, so the growth is approximate.")
+LB_DERIVED_CF = " The net income is the cash-flow statement's, because the income statement had none."
+LB_LIMITS_NI = ("Prices are the last close of each fiscal year, with dividends not added back. Net income is as Yahoo reports it, one-off gains "
+                "and losses included. Yahoo's free data holds only about four years of annual figures, so it cannot look back further. "
+                "EPS is on today's share count, so a stock split cannot throw it off.")
+LB_RETRY = "The app keeps Yahoo's answers for an hour, so try again later, or reboot the app from Manage app to clear them."
 
 
 def _yahoo_prices_and_splits(symbol, period):
@@ -2974,17 +2994,70 @@ def fetch_lookback_history(symbol: str) -> dict:
     return _yahoo_prices_and_splits(symbol, LB_PERIOD)
 
 
-def lookback_source(snap, m):
-    """What the look-back needs from the snapshot, as plain numbers, with nothing fetched: each annual period's EPS and net income by period
-    end, and today's share count (Yahoo's own, else market cap over price). None when the statements have no annual EPS at all."""
-    inc, info = snap.get("income"), snap.get("info") or {}
-    eps = _by_day(inc, *LB_EPS_ROWS)
-    if not eps:
-        return None
+def _lookback_shares(info, m):
+    """Today's share count: Yahoo's own (shares outstanding, else its implied count), else market cap over price. None when there is none."""
     shares = next((v for v in (num(info.get(k)) for k in ("sharesOutstanding", "impliedSharesOutstanding")) if v and v > 0), None)
     if shares is None and m.get("market_cap") and m.get("price"):
         shares = m["market_cap"] / m["price"]
-    return {"eps": eps, "ni": _by_day(inc, *LB_NI_ROWS), "shares": shares}
+    return shares
+
+
+def share_count_fits(shares, m):
+    """Whether today's share count agrees, within a factor of LB_SHARES_BAND, with the count Yahoo's own trailing EPS is on (trailing net
+    income over trailing EPS): True or False, and None when a figure is missing or not positive, so there is nothing to compare."""
+    eps, ni = m.get("eps_ttm"), m.get("ni_ttm")
+    if not (shares and shares > 0 and eps and eps > 0 and ni and ni > 0):
+        return None
+    return 1 / LB_SHARES_BAND <= shares * eps / ni <= LB_SHARES_BAND
+
+
+def lookback_derived_eps(ni, shares, m):
+    """Annual EPS worked out as net income over today's share count -> {period end: EPS}. It is on today's count by construction, so a stock
+    split cannot throw it off, and it ignores buybacks and new shares since. Empty when there is no net income or share count, or when the
+    share count does not fit Yahoo's own trailing EPS (a second share class or an ADR ratio would put every figure far out)."""
+    if not ni or not shares or shares <= 0 or share_count_fits(shares, m) is False:
+        return {}
+    return {day: v / shares for day, v in ni.items()}
+
+
+def lookback_source(snap, m):
+    """What the look-back needs from the snapshot, as plain numbers, with nothing fetched: each annual period's EPS and net income by period
+    end, and today's share count. The EPS is Yahoo's when it sent at least LB_MIN_YEARS years of it. When it did not (Yahoo sent none for
+    Nvidia), it is net income over today's share count, from the income statement or else the cash-flow statement, and the source says so:
+    "eps_from" is "ni_shares" and "ni_from" names the statement. None when there is no annual EPS and none can be worked out."""
+    inc, info = snap.get("income"), snap.get("info") or {}
+    eps = _by_day(inc, *LB_EPS_ROWS)
+    shares = _lookback_shares(info, m)
+    src = {"eps": eps, "ni": _by_day(inc, *LB_NI_ROWS), "shares": shares}
+    if len(eps) >= LB_MIN_YEARS:
+        return src
+    ni, ni_from = src["ni"], "income statement"
+    if len(ni) < LB_MIN_YEARS:
+        cash_ni = _by_day(snap.get("cashflow"), *LB_CF_NI_ROWS)
+        if len(cash_ni) > len(ni):
+            ni, ni_from = cash_ni, "cash-flow statement"
+    derived = lookback_derived_eps(ni, shares, m)
+    if len(derived) >= LB_MIN_YEARS:
+        return {"eps": derived, "ni": ni, "shares": shares, "eps_from": "ni_shares", "ni_from": ni_from}
+    return src if eps else None
+
+
+def lookback_facts(snap, m):
+    """What Yahoo's yearly statements held, for the sentence that says why there is nothing to look back on: the years of figures in the
+    income statement (a count, and the first and last period end), the years of EPS and of net income (income statement and cash-flow
+    statement apart), the share count, and whether it fits Yahoo's own trailing EPS (True, False or None)."""
+    inc, info = snap.get("income"), snap.get("info") or {}
+    days = set()
+    if isinstance(inc, pd.DataFrame) and not inc.empty:
+        for col, has in zip(inc.columns, inc.notna().any(axis=0).tolist()):
+            if has:
+                days.add(_iso_day(col))
+    days.discard("")
+    days = sorted(days)
+    shares = _lookback_shares(info, m)
+    return {"years": len(days), "first": days[0] if days else "", "last": days[-1] if days else "",
+            "eps": len(_by_day(inc, *LB_EPS_ROWS)), "ni": len(_by_day(inc, *LB_NI_ROWS)),
+            "cf_ni": len(_by_day(snap.get("cashflow"), *LB_CF_NI_ROWS)), "shares": shares, "fits": share_count_fits(shares, m)}
 
 
 def split_factor(splits, day):
@@ -3023,14 +3096,15 @@ def eps_basis(eps, ni, shares, factor):
 
 def lookback_eps(src, splits):
     """Each annual EPS of the source on today's share count -> {period end: {"eps", "how", "why", "factor"}}. "how" is 'plain' (no split of
-    note came after the period end, or the EPS is a loss, which is a loss on any share count), 'adjusted' (Yahoo has already put it on
-    today's count) or 'reported' (it was per the shares of the day, so it is divided by the split factor). When a split came and the numbers
-    cannot say which, "eps" is None and "why" says so."""
+    note came after the period end, or the EPS is a loss, which is a loss on any share count, or the EPS was worked out from net income
+    over today's share count), 'adjusted' (Yahoo has already put it on today's count) or 'reported' (it was per the shares of the day, so it
+    is divided by the split factor). When a split came and the numbers cannot say which, "eps" is None and "why" says so."""
     out = {}
+    derived = src.get("eps_from") == "ni_shares"
     for day, eps in sorted(src["eps"].items()):
         f = split_factor(splits, day)
         cell = {"eps": None, "how": None, "why": "", "factor": f}
-        if eps <= 0:
+        if eps <= 0 or derived:
             cell.update(eps=eps, how="plain")
         elif not 1e-9 < f < 1e9:
             cell["why"] = "Yahoo's stock-split history for this company is not usable, so older per-share figures cannot be put on today's share count."
@@ -3231,6 +3305,43 @@ def lookback_counts_line(counts):
         return ""
     return (f"Of the {n} year-end{'' if n == 1 else 's'} checked, EPS grew faster than the price needed in {counts['ahead']}, "
             f"about as fast in {counts['close']} and slower in {counts['behind']}.")
+
+
+def _years_word(n):
+    """'1 year', '4 years'."""
+    return f"{n} year{'' if n == 1 else 's'}"
+
+
+def lookback_gap_text(facts):
+    """The sentence for a company with nothing to look back on: what Yahoo's yearly statements lacked, from lookback_facts (or, when reading
+    them failed, the name of the error). It never claims more than the facts say."""
+    if not isinstance(facts, dict) or not facts:
+        return "The look-back could not read this company's yearly figures, so there is nothing to look back on."
+    if facts.get("error"):
+        return (f"The look-back could not read this company's yearly figures ({facts['error']}), so there is nothing to look back on. "
+                "The numbers above are unaffected.")
+    if not facts.get("years"):
+        return f"Yahoo's yearly statements did not arrive for this company, so there is nothing to look back on. {LB_RETRY}"
+    first, last = facts.get("first"), facts.get("last")
+    span = (f", {_month_year(first)}" if first == last else f", {_month_year(first)} to {_month_year(last)}") if first and last else ""
+    head = f"Yahoo's yearly statements for this company ({_years_word(facts['years'])}{span}) had no earnings per share"
+    if max(facts.get("ni") or 0, facts.get("cf_ni") or 0) < LB_MIN_YEARS:
+        return f"{head}, and not enough net income to work it out from, so there is nothing to look back on. {LB_RETRY}"
+    if not facts.get("shares"):
+        return f"{head}, and no share count to work it out from net income, so there is nothing to look back on. {LB_RETRY}"
+    if facts.get("fits") is False:
+        return (f"{head}, and the share count Yahoo gave does not fit its own earnings per share (a second share class, perhaps), so net "
+                "income could not be turned into EPS with confidence. There is nothing to look back on.")
+    return f"{head}, and net income could not be turned into EPS, so there is nothing to look back on. {LB_RETRY}"
+
+
+def lookback_gap_detail(facts):
+    """One line of what arrived, under that sentence, so a screenshot says what Yahoo sent. Empty when no statement arrived at all."""
+    if not isinstance(facts, dict) or not facts.get("years"):
+        return ""
+    share = "missing" if not facts.get("shares") else "does not fit Yahoo's trailing EPS" if facts.get("fits") is False else "found"
+    return (f"What arrived: EPS for {_years_word(facts.get('eps') or 0)}, net income for {_years_word(facts.get('ni') or 0)} "
+            f"(cash-flow statement: {_years_word(facts.get('cf_ni') or 0)}), share count {share}.")
 
 
 def lookback_strip_html(rows, sym):
@@ -3902,8 +4013,13 @@ def show_lookback(m, fcfg):
         return
     src = m.get("lb_src")
     if not src:
-        say("info", "Yahoo gave no annual earnings per share for this company, so there is nothing to look back on.")
+        facts = m.get("lb_facts")
+        say("info", lookback_gap_text(facts))
+        detail = lookback_gap_detail(facts)
+        if detail:
+            st.caption(esc(detail))
         return
+    derived = src.get("eps_from") == "ni_shares"
     if st.session_state.get("lb_failed") == m["ticker"]:
         got = {"status": "no_history", "error": st.session_state.get("lb_error") or ""}
     else:
@@ -3915,7 +4031,7 @@ def show_lookback(m, fcfg):
         say("info", f"The price is in {m.get('currency')} but the statements are in {m.get('fin_currency')}, so a P/E would mix two "
                     "currencies. The look-back is skipped.")
     elif got["status"] == "few":
-        say("info", "Yahoo gave fewer than two years of annual EPS, so there is no year to look back on.")
+        say("info", f"Yahoo gave fewer than two years of annual {'net income' if derived else 'EPS'}, so there is no year to look back on.")
     elif got["status"] == "no_history":
         say("info", f"Yahoo sent no usable price history just now ({got['error'] or 'no reason given'}), so the look-back cannot be built. "
                     "Untick the box and tick it again later to try once more.")
@@ -3924,10 +4040,12 @@ def show_lookback(m, fcfg):
         line = lookback_counts_line(got["counts"])
         if line:
             st.caption(esc(f"{line} {LB_SMALL}"))
+        if derived:
+            st.caption(esc(LB_DERIVED + (LB_DERIVED_CF if src.get("ni_from") == "cash-flow statement" else "")))
         st.caption(esc(LB_HOW))
         for note in got["notes"]:
             st.caption(esc(note))
-        st.caption(esc(LB_LIMITS))
+        st.caption(esc(LB_LIMITS_NI if derived else LB_LIMITS))
 
 
 def show_views(m, fwd, fcfg):
@@ -5339,8 +5457,13 @@ def run_public(cfg):
         m["stress"] = None
     try:
         m["lb_src"] = lookback_source(snap, m)
-    except Exception:  # noqa: BLE001 - the look-back is an optional extra: never let it stop the screen
-        m["lb_src"] = None
+    except Exception as exc:  # noqa: BLE001 - the look-back is an optional extra: never let it stop the screen
+        m["lb_src"], m["lb_facts"] = None, {"error": type(exc).__name__}
+    if not m["lb_src"] and "lb_facts" not in m:
+        try:
+            m["lb_facts"] = lookback_facts(snap, m)
+        except Exception as exc:  # noqa: BLE001 - what Yahoo sent is only for the sentence that explains an empty look-back
+            m["lb_facts"] = {"error": type(exc).__name__}
     if cfg.get("show_context"):
         try:
             m["ctx_info"] = ctx_info(snap)
