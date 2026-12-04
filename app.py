@@ -112,6 +112,11 @@ there is still nothing to look back on, the panel says what Yahoo's statements h
 EPS is used whenever it sent two years or more, so a company that worked before gives the same panel. Display only: no number in the
 model, no score, label, gate or entry price changes, and nothing new is requested from Yahoo.
 
+Version 2.9.0 adds to the look-back what the price really did over the next one and two years, set beside the EPS change and the P/E
+change: the price change is the EPS change times the P/E change, so a gain can be told apart as earnings growth or a rising P/E, and
+a fall as lost earnings or a falling P/E. It uses the year-end closes the look-back already has; display only, nothing new is asked
+of Yahoo, and no number in the model, no score, label, gate or entry price changes.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -174,7 +179,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.8.1 (the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.9.0 (the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2951,8 +2956,8 @@ LB_SHARES_BAND = 2.0           # today's share count may be up to this many time
                                # income over trailing EPS) before it is judged to be the wrong count and not used to work out an EPS
 LB_ASK = "Load the look-back (asks Yahoo once more, for the price history)"
 LB_INTRO = ("One company's own track record, in hindsight. For each recent year-end it shows the P/E then, the same price on the EPS that "
-            "came one and two years later, and the growth the model needed at that price against the growth that came. It is not a "
-            "forecast and it changes no score or entry price.")
+            "came one and two years later, the growth the model needed at that price against the growth that came, and what the price "
+            "really did over those years. It is not a forecast and it changes no score or entry price.")
 LB_HOW = ("How to read it: the first P/E is that year-end's price on that year's EPS. The second is the same price on the EPS that came "
           "later: a big fall means the earnings grew into the price, and a small fall or a rise means they did not. Needed is what the "
           "model asks of EPS growth at that price, with your current settings, as a yearly average over the years compared. The model never "
@@ -2960,6 +2965,9 @@ LB_HOW = ("How to read it: the first P/E is that year-end's price on that year's
 LB_LIMITS = ("Prices are the last close of each fiscal year, with dividends not added back. EPS is Yahoo's annual diluted EPS, one-off gains "
              "and losses included. Yahoo's free data holds only about four years of annual figures, so it cannot look back further. A stock "
              "split can throw old per-share figures off: where the app cannot tell which share count they are on, it says it can't check.")
+LB_PRICE_NOTE = ("The price lines show what the price really did after each year-end, where the lines above hold the old price fixed. "
+                 "A price change is the EPS change times the P/E change: a gain bigger than the EPS growth means the P/E rose, and a smaller "
+                 "one that it fell. These P/Es are each year-end's own price on that year's EPS.")
 LB_SMALL = "A few year-ends are a small sample, and one company's past says nothing certain about what comes next."
 LB_DERIVED = ("Yahoo sent too little earnings-per-share history for this company (the look-back needs two years), so EPS here is net income "
               "divided by today's share count. That ignores buybacks and new shares since, so the growth is approximate.")
@@ -3158,8 +3166,24 @@ def _month_year(day):
     return datetime.fromisoformat(day).strftime("%b %Y")
 
 
+def lookback_actual(by_day, day, price, e0, e):
+    """What the price really did by a later year-end `day`, for the lines that set it beside the EPS: "price_at" (the close then; None when
+    Yahoo has none near that year-end) and "price_chg", and, when that year's EPS `e` is known and positive, "eps_chg" (against the EPS `e0`
+    at the price `price`), "pe_at" (the close over that year's EPS) and "pe_chg". The price change is the EPS change times the P/E change."""
+    out = {"price_at": None, "price_chg": None, "eps_chg": None, "pe_at": None, "pe_chg": None}
+    got = price_on(by_day, day)
+    if got is None or not price > 0 or not got[1] > 0:
+        return out
+    px = got[1]
+    out["price_at"], out["price_chg"] = px, px / price - 1
+    if e is not None and e > 0:
+        out.update(eps_chg=e / e0 - 1, pe_at=px / e, pe_chg=(px / e) / (price / e0) - 1)
+    return out
+
+
 def _lookback_row(m, cfg, d, eps, days, by_day):
-    """One year-end of the look-back: the price and EPS then, the P/E on the EPS one and two years later, what the price needed and what came."""
+    """One year-end of the look-back: the price and EPS then, the P/E on the EPS one and two years later, what the price needed and what came,
+    and what the price really did by those later year-ends."""
     row = {"day": d, "label": f"Year to {_month_year(d)}", "skip": "", "later": []}
     here = eps[d]
     if here["eps"] is None:
@@ -3184,7 +3208,7 @@ def _lookback_row(m, cfg, d, eps, days, by_day):
         cell = eps[dn]
         e = cell["eps"]
         row["later"].append({"years": years, "day": dn, "eps": e, "pe": price / e if (e is not None and e > 0) else None,
-                             "how": cell["how"]})
+                             "how": cell["how"], **lookback_actual(by_day, dn, price, e0, e)})
     usable = [x for x in row["later"] if x["eps"] is not None]
     if usable:
         far = usable[-1]                               # the farthest later year that has a figure
@@ -3274,8 +3298,35 @@ def lookback_verdict_line(r):
     return f"The price needed {ask} {span}. {came}."
 
 
+def _signed_pct(v):
+    """A change as a whole-number percentage with its sign: '+33%', '-20%', '0%'."""
+    n = round(v * 100)
+    return "0%" if n == 0 else f"{n:+,d}%"
+
+
+def lookback_price_line(r, x, sym):
+    """One line of what the price really did by a later year-end, beside the EPS: the close then and its change, the EPS change and the P/E
+    change (the price change is the EPS change times the P/E change) with the P/E then and now. It says why when the EPS or the close is
+    missing."""
+    when = "Price a year on" if x["years"] == 1 else "Price two years on"
+    if x.get("price_at") is None:
+        return f"{when}: n/a (Yahoo's price history has no close near that year-end)"
+    head = f"{when}: {fmt_price(x['price_at'], sym)} ({_signed_pct(x['price_chg'])})"
+    if x["eps"] is None:
+        return f"{head}; EPS n/a (a stock split makes the older EPS unreliable)"
+    if x.get("eps_chg") is None:
+        return f"{head}; EPS was a loss, so no P/E change"
+    return f"{head}; EPS {_signed_pct(x['eps_chg'])}, P/E {_signed_pct(x['pe_chg'])} ({r['pe']:.1f}x → {x['pe_at']:.1f}x)"
+
+
+def lookback_has_price_lines(rows):
+    """Whether any row has a close at a later year-end, so the note that explains the price lines is worth showing."""
+    return any(x.get("price_at") is not None for r in rows for x in r.get("later", []))
+
+
 def lookback_tiles(rows, sym):
-    """The rows as tiles for rng_tiles_html: a label, a value (the P/E then and the P/E on the latest later EPS) and some small lines."""
+    """The rows as tiles for rng_tiles_html: a label, a value (the P/E then and the P/E on the latest later EPS) and some small lines: the
+    P/E then, the P/E of the same price on each later EPS, the verdict, and what the price really did by each later year-end."""
     tiles = []
     for r in rows:
         if r["skip"]:
@@ -3294,6 +3345,7 @@ def lookback_tiles(rows, sym):
                 lines.append(f"{when}: EPS {fmt_price(x['eps'], sym)} = {x['pe']:.1f}x")
         if r.get("verdict"):
             lines.append(lookback_verdict_line(r))
+        lines += [lookback_price_line(r, x, sym) for x in r["later"]]
         tiles.append((r["label"], value, lines))
     return tiles
 
@@ -4043,6 +4095,8 @@ def show_lookback(m, fcfg):
         if derived:
             st.caption(esc(LB_DERIVED + (LB_DERIVED_CF if src.get("ni_from") == "cash-flow statement" else "")))
         st.caption(esc(LB_HOW))
+        if lookback_has_price_lines(got["rows"]):
+            st.caption(esc(LB_PRICE_NOTE))
         for note in got["notes"]:
             st.caption(esc(note))
         st.caption(esc(LB_LIMITS_NI if derived else LB_LIMITS))
@@ -5610,7 +5664,10 @@ def main():
             "- **Look-back (inside the Valuation tab, folded):** one company's own track record, in hindsight. For each of the "
             "last few fiscal year-ends it takes that day's closing price and that year's EPS, shows the P/E then and the P/E of "
             "the same price on the EPS that came one and two years later, and sets the growth the model would have needed at "
-            "that price, with your current settings, beside the growth the EPS delivered. It uses Yahoo's annual statements, "
+            "that price, with your current settings, beside the growth the EPS delivered. It also shows what the price really "
+            "did over those one and two years beside the change in EPS and in P/E (the price change is the EPS change times the "
+            "P/E change), so a gain can be told apart as earnings growth or a rising P/E. When Yahoo sends fewer than two years "
+            "of EPS, EPS is net income over today's share count and the panel says so. It uses Yahoo's annual statements, "
             "which hold only about four years, and the daily price history, which it asks for only when you tick its box. Old "
             "per-share figures can be thrown off by stock splits: the app judges, from net income and EPS, which share count "
             "Yahoo's figure is on, and shows can't check when it cannot tell. Profit includes one-off gains and losses. It "
