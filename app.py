@@ -117,6 +117,12 @@ change: the price change is the EPS change times the P/E change, so a gain can b
 a fall as lost earnings or a falling P/E. It uses the year-end closes the look-back already has; display only, nothing new is asked
 of Yahoo, and no number in the model, no score, label, gate or entry price changes.
 
+Version 2.9.1 stops a stray touch from changing the valuation. On a phone the sliders sit in the way of the thumb that scrolls the
+page, and a touch that landed on one moved it and so moved the three numbers. The six valuation sliders (and the long-horizon what-if
+sliders) are now locked until a switch above them is turned on: a locked slider, the growth-basis switch and the Reset button do
+nothing when touched. A new run locks them again, and a line under the switch names any setting that is not at its default. Display
+only: the model, the scores, the labels, the gates and the entry price are exactly what they were.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -179,7 +185,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.9.0 (the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.9.1 (the valuation sliders are locked until you unlock them, so a stray touch cannot change a number; the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2477,6 +2483,47 @@ def at_defaults(cfg):
     return all(cfg.get(k) == v for k, v in VAL_DEFAULTS.items())
 
 
+# Version 2.9.1: the sliders that change a number on the page are locked until a switch is turned on, so a thumb that lands on one
+# while scrolling a phone changes nothing. The switches keep their state in st.session_state under these keys; off is locked.
+VAL_EDIT = "val_edit"          # unlocks the six valuation sliders, the growth-basis switch and the Reset button
+LH_EDIT = "lh_edit"            # unlocks the four inputs of the long-horizon what-if
+LOCK_LABEL = "Unlock the sliders"
+LOCK_WHATIF_LABEL = "Unlock the what-if sliders"
+LOCK_HELP = "Off = locked: touching a slider, the growth basis or Reset does nothing, so the numbers cannot change by accident."
+LOCK_OFF_TEXT = "Locked. Touching a slider does nothing, so the numbers cannot change by accident. Switch on to adjust them."
+LOCK_ON_TEXT = "Unlocked. Switch it off when you have finished, so a stray touch cannot change a number."
+MOVE_TEXT = "Move a slider and the three numbers above change when you let go. There is nothing to run again."
+LOCK_WHATIF_HELP = "Off = locked: touching these does nothing, so the answer cannot change by accident."
+LOCK_WHATIF_OFF_TEXT = "Locked. Touching these does nothing. Switch on to change the years, the growth or the exit P/E."
+LOCK_WHATIF_ON_TEXT = "Unlocked. Switch it off when you have finished, so a stray touch cannot change the answer."
+
+
+def relock():
+    """Lock the valuation sliders and the what-if sliders again. A new run, or a company picked from a list, starts locked."""
+    for key in (VAL_EDIT, LH_EDIT):
+        st.session_state[key] = False
+
+
+def setting_words(cfg):
+    """The six valuation settings in cfg as the page words them, in the order of the sliders: [(slider label, shown value)]."""
+    return [("Margin of safety", f"{cfg['mos'] * 100:.0f}%"),
+            ("Required annual return", f"{cfg['req_return'] * 100:.0f}%"),
+            ("Growth basis", str(cfg["growth_basis"]).split(":")[0]),
+            ("Maximum growth assumed", f"{cfg['max_growth'] * 100:.0f}%"),
+            ("Target PEG for the exit multiple", f"{cfg['target_peg']:.1f}"),
+            ("Maximum exit P/E", f"{cfg['max_pe']:.0f}x")]
+
+
+def changed_line(cfg):
+    """One sentence naming each valuation setting in cfg that is not at its default, with the default beside it. Empty when all six
+    are at their defaults."""
+    now, was = setting_words(cfg), setting_words(VAL_DEFAULTS)
+    parts = [f"{label.lower()} {a} (default {b})" for (label, a), (_, b) in zip(now, was) if a != b]
+    if not parts:
+        return ""
+    return f"Not at the defaults: {', '.join(parts)}. The three numbers above show what each was at the defaults."
+
+
 def default_scenario(m, fcfg, rates=None):
     """The model at the default slider settings, for the 'was' figures. A required return that a rate link has set stays
     as the link set it, because the slider is not what drives it then."""
@@ -3958,21 +4005,23 @@ def raw_inputs_table(m):
     return pd.DataFrame(items, columns=["Input", "Value"])
 
 
-def pick_basis():
+def pick_basis(locked=False):
     """The growth-basis switch: a segmented control where Streamlit has one (a horizontal radio on older versions), so
-    one tap changes it. Tapping the chosen segment again clears a segmented control; the last choice is put back."""
+    one tap changes it. Tapping the chosen segment again clears a segmented control; the last choice is put back. While
+    'locked' a touch does nothing."""
     ss = st.session_state
     names = list(GROWTH_BASES)
     hint = "How the growth rate is taken from the company's profit and sales history."
     if hasattr(st, "segmented_control"):
-        options = dict(format_func=lambda name: name.split(":")[0], key="val_basis", on_change=restore_basis, help=hint)
+        options = dict(format_func=lambda name: name.split(":")[0], key="val_basis", on_change=restore_basis, help=hint,
+                       disabled=locked)
         try:
             picked = st.segmented_control("Growth basis", names, width="stretch", **options)
         except Exception:       # noqa: BLE001 - a Streamlit whose segmented control has no width option
             picked = st.segmented_control("Growth basis", names, **options)
     else:
         picked = st.radio("Growth basis", names, format_func=lambda name: name.split(":")[0], key="val_basis",
-                          horizontal=True, help=hint)
+                          horizontal=True, help=hint, disabled=locked)
     basis = picked if isinstance(picked, str) and picked in GROWTH_BASES else ss.get(VAL_BASIS_LAST, names[0])
     ss[VAL_BASIS_LAST] = basis
     return basis
@@ -3999,15 +4048,25 @@ def show_scenario(m, fwd, fcfg, rates=None):
     except Exception:  # noqa: BLE001 - an extra line must never stop the panel
         pass
     show_html(scenario_html(view))
-    st.caption("Move a slider and the three numbers above change when you let go. There is nothing to run again.")
-    st.slider("Margin of safety", 5, 50, step=5, key="val_mos", format="%d%%",
+    editing = st.toggle(LOCK_LABEL, key=VAL_EDIT, help=LOCK_HELP)
+    locked = not editing
+    st.caption(LOCK_ON_TEXT if editing else LOCK_OFF_TEXT)
+    if editing:
+        st.caption(MOVE_TEXT)
+    try:
+        line = changed_line(held)
+        if line:
+            st.caption(esc(line))
+    except Exception:  # noqa: BLE001 - an extra line must never stop the panel
+        pass
+    st.slider("Margin of safety", 5, 50, step=5, key="val_mos", format="%d%%", disabled=locked,
               help="How far below fair value the entry price sits. Higher = a lower entry price. It never changes fair "
                    "value or the implied return.")
-    st.slider("Required annual return", 8, 20, step=1, key="val_req", format="%d%%",
+    st.slider("Required annual return", 8, 20, step=1, key="val_req", format="%d%%", disabled=locked,
               help="What you want to earn each year. Higher = a lower fair value. It never changes the implied return.")
     if rates["r_linked"]:
         show_chip(f"Not used right now: the required return is tied to the 10-year yield ({fmt_rate(rates['req_return'])})")
-    pick_basis()
+    pick_basis(locked)
     basis = fcfg["growth_basis"]
     grown = (f"{fwd['g'] * 100:.1f}% growth used for {t}" if abs(fwd["g"] - fwd["g_raw"]) < 1e-12 else
              f"{fwd['g'] * 100:.1f}% growth used for {t} ({fwd['g_raw'] * 100:.1f}% before the 0% floor)" if fwd["g_raw"] < 0 else
@@ -4017,16 +4076,16 @@ def show_scenario(m, fwd, fcfg, rates=None):
     if note:
         show_chip(note)
     limits = growth_limits(m, fcfg, fwd)
-    st.slider("Maximum growth assumed", 5, 40, step=1, key="val_gmax", format="%d%%",
+    st.slider("Maximum growth assumed", 5, 40, step=1, key="val_gmax", format="%d%%", disabled=locked,
               help="Growth is held at or below this, however fast the company has grown.")
     show_chip(limits["max_growth"][1], limits["max_growth"][0])
-    st.slider("Target PEG for the exit multiple", 0.8, 2.5, step=0.1, key="val_peg", format="%.1f",
+    st.slider("Target PEG for the exit multiple", 0.8, 2.5, step=0.1, key="val_peg", format="%.1f", disabled=locked,
               help="Sets the exit P/E as this number x growth. The exit P/E never goes above today's P/E.")
     show_chip(limits["target_peg"][1], limits["target_peg"][0])
-    st.slider("Maximum exit P/E", 12, 45, step=1, key="val_pe", format="%dx",
+    st.slider("Maximum exit P/E", 12, 45, step=1, key="val_pe", format="%dx", disabled=locked,
               help="The exit P/E never goes above this.")
     show_chip(limits["max_pe"][1], limits["max_pe"][0])
-    st.button("Reset to defaults", key="val_reset", on_click=reset_valuation, disabled=at_default)
+    st.button("Reset to defaults", key="val_reset", on_click=reset_valuation, disabled=at_default or locked)
 
 
 def seed_horizon():
@@ -4041,10 +4100,13 @@ def show_horizon(m, fwd, fcfg):
     s = m["sym"]
     st.caption("For a company you expect to keep growing fast. You choose how fast, for how long and what the shares will trade "
                "at in the end. Nothing here changes the entry price or any score.")
-    years = st.radio("Years ahead", list(LH_YEARS), horizontal=True, key="lh_years")
-    g0 = st.slider("Growth in year 1", 0, 80, step=1, key="lh_g0", format="%d%%")
-    gt = st.slider("Growth in the last year", 0, 20, step=1, key="lh_gt", format="%d%%")
-    pe = st.slider("Exit P/E after those years", 8, 45, step=1, key="lh_pe", format="%dx")
+    editing = st.toggle(LOCK_WHATIF_LABEL, key=LH_EDIT, help=LOCK_WHATIF_HELP)
+    locked = not editing
+    st.caption(LOCK_WHATIF_ON_TEXT if editing else LOCK_WHATIF_OFF_TEXT)
+    years = st.radio("Years ahead", list(LH_YEARS), horizontal=True, key="lh_years", disabled=locked)
+    g0 = st.slider("Growth in year 1", 0, 80, step=1, key="lh_g0", format="%d%%", disabled=locked)
+    gt = st.slider("Growth in the last year", 0, 20, step=1, key="lh_gt", format="%d%%", disabled=locked)
+    pe = st.slider("Exit P/E after those years", 8, 45, step=1, key="lh_pe", format="%dx", disabled=locked)
     ui = lh_settings({"lh_years": years, "lh_g0": g0, "lh_gt": gt, "lh_pe": pe})
     case = horizon_case(m, fcfg, ui["years"], ui["g0"], ui["gt"], ui["pe"])
     need = horizon_needed_growth(m, fcfg, ui["years"], ui["gt"], ui["pe"])
@@ -5267,6 +5329,7 @@ def needs_lookup(cfg):
 def begin_run(cfg):
     """A click on the run button: settle which company is meant, then start the run, ask, or explain."""
     ss = st.session_state
+    relock()                # a new run starts with the sliders locked
     for key in (LOOKUP_PENDING, LOOKUP_NOTICE, LOOKUP_NOTE):
         ss.pop(key, None)
     if not needs_lookup(cfg):
@@ -5294,6 +5357,7 @@ def choose_option(symbol):
     pending = ss.get(LOOKUP_PENDING)
     if not pending or symbol not in {c["symbol"] for c in pending["options"]}:
         return
+    relock()
     for key in (LOOKUP_PENDING, LOOKUP_NOTICE, LOOKUP_NOTE):
         ss.pop(key, None)
     ss["active_cfg"] = {**pending["cfg"], "ticker": symbol}
