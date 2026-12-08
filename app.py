@@ -123,6 +123,19 @@ sliders) are now locked until a switch above them is turned on: a locked slider,
 nothing when touched. A new run locks them again, and a line under the switch names any setting that is not at its default. Display
 only: the model, the scores, the labels, the gates and the entry price are exactly what they were.
 
+Version 2.10.0 adds a Hidden risks tab, for what a balance sheet does not say on its face. Display only: no score, label, gate, valuation
+or entry price changes, and nothing new is fetched from Yahoo:
+  * Nine checks   - worked out from the annual statements the app has already loaded: cash from operations against profit, receivables
+                     against sales, stock and payables against the cost of goods sold, goodwill and other intangibles against assets and
+                     equity, reported against normalised profit, the tax rate, share-based pay against cash from operations, and minority
+                     interest and preferred shares against total equity. Each row shows the numbers behind it, says why it matters and where
+                     to look, and sits under Look closer, Nothing unusual or Cannot be checked. Where Yahoo has no figure the row says so:
+                     a missing line is never read as zero and nothing is estimated. The cut-offs are rules of thumb. Debt due within a year
+                     and interest cover stay on the Stress tests tab.
+  * What no statement can show - a short list for the company's market (shares pledged by the owners, contingent liabilities, deals with
+                     related companies and the auditor's remarks for an Indian stock; the sections of the annual report for a US stock),
+                     with where to read each one.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -185,7 +198,7 @@ YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyc
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.9.1 (the valuation sliders are locked until you unlock them, so a stray touch cannot change a number; the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.10.0 (a Hidden risks tab: nine checks on what the balance sheet does not say on its face, with the numbers behind each, and a list of what no statement can show; the valuation sliders are locked until you unlock them, so a stray touch cannot change a number; the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -2078,6 +2091,461 @@ def _filing_notes(fl, today):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 3e. BEYOND THE BALANCE SHEET  (version 2.10: what the statements do not say on their face; information only)
+# ══════════════════════════════════════════════════════════════════════════════
+# Nine checks worked out from the annual statements already in the snapshot (nothing new is fetched). Each ends in one of three
+# states: "look" (worth a closer look), "ok" (nothing unusual) or "na" (cannot be checked, because Yahoo has no figure for it).
+# A figure that is missing is never filled in. The cut-offs are rules of thumb that nobody has calibrated, and nothing here
+# reaches a pillar, a score, a label, a gate, a valuation or an entry price. Debt due within a year and interest cover are
+# already on the Stress tests tab, so they are not repeated.
+RISK_YEARS = 3                     # annual periods one check looks at, newest first (Yahoo holds about four)
+RISK_CASH_LATEST = 0.6             # cash from operations under this many times profit in the latest year ...
+RISK_CASH_LOOK = 0.8               # ... or under this many times over the years shown (when there are two or more)
+RISK_PACE_GAP = 0.15               # receivables, stock or payables growing this far ahead of sales or of the cost of goods sold
+RISK_DAYS_RISE = 10                # ... or their "days" figure rising in each of the last two years and by this many days in all
+RISK_PACE_MIN_DAYS = 15            # a days figure under this is too small for either rule to mean much
+RISK_INTANG_ASSETS = 0.30          # goodwill and other intangibles over this share of total assets ...
+RISK_INTANG_EQUITY = 0.50          # ... or over this share of shareholders' equity (or tangible book value below zero)
+RISK_ONEOFF = 0.10                 # reported profit this far from Yahoo's normalised profit
+RISK_TAX_LOW = 0.10                # an effective tax rate under this
+RISK_SBC_OCF = 0.15                # share-based pay over this share of cash from operations
+RISK_CLAIMS = 0.10                 # minority interest and preferred shares over this share of total equity
+RISK_CHECKS = (                    # key, the question the row asks (the order of the checks)
+    ("cash", "Is the profit turning into cash?"),
+    ("receivables", "Are customers paying more slowly?"),
+    ("inventory", "Is stock piling up?"),
+    ("payables", "Is the company leaning on its suppliers?"),
+    ("intangibles", "How much of the assets is goodwill and other intangibles?"),
+    ("oneoffs", "Is part of the profit a one-off?"),
+    ("tax", "Is a low tax bill lifting the profit?"),
+    ("sbc", "Who pays the staff: the company or you?"),
+    ("claims", "Do other owners rank ahead of you?"),
+)
+RISK_TITLES = dict(RISK_CHECKS)
+RISK_STATE_ORDER = ("look", "ok", "na")
+RISK_GROUPS = {"look": "Look closer", "ok": "Nothing unusual", "na": "Cannot be checked"}
+RISK_KIND = {"look": "mixed", "ok": "strong", "na": "insufficient"}      # the row colours the pillar list already uses
+RISK_INTRO = ("Things a balance sheet does not say on its face, worked out from the annual statements Yahoo provides. "
+              "Information only: nothing here changes a score, a label, a price or the valuation. Anything under Look "
+              "closer is a question to ask, not a finding.")
+RISK_STRESS_POINTER = ("Debt that falls due within a year and the interest bill are on the Stress tests tab, so they are "
+                       "not repeated here.")
+
+
+def _pct(v):
+    """A fraction as a percentage: one decimal under 10%, none from 10% up, and plain '0%' for what rounds to zero."""
+    r = round(v * 100, 1)
+    if r == 0:
+        return "0%"
+    return f"{r:.0f}%" if abs(r) >= 10 else f"{r:.1f}%"
+
+
+def _bold(text):
+    return f"**{text}**"
+
+
+def _moved(v):
+    """'grew 34%', 'fell 5%' or 'was unchanged' for a change given as a fraction."""
+    r = round(v * 100, 1)
+    return "was unchanged" if r == 0 else f"{'grew' if v > 0 else 'fell'} {_bold(_pct(abs(v)))}"
+
+
+_BACK = ("", "a year earlier", "two years earlier", "three years earlier")
+
+
+def _years_text(parts, days):
+    """['0.6 times profit', '0.7 times'] over two year-ends -> '0.6 times profit in the year to 2026-03-31 and 0.7 times a year
+    earlier'. The first year is named by its date, the others by how far back they are."""
+    bits = [f"{parts[0]} in the year to {days[0]}"]
+    bits += [f"{p} {_BACK[i] if i < len(_BACK) else f'{i} years earlier'}" for i, p in enumerate(parts[1:], 1)]
+    return bits[0] if len(bits) == 1 else ", ".join(bits[:-1]) + " and " + bits[-1]
+
+
+def _consecutive(days, n=RISK_YEARS):
+    """Up to n period ends, newest first, each about a year before the one ahead of it. A missing year ends the run: a gap is
+    never bridged, so the years a check compares are always neighbours."""
+    pool = sorted(set(days), reverse=True)
+    if not pool:
+        return []
+    run = [pool[0]]
+    while len(run) < n:
+        earlier = _year_before(pool, run[-1])
+        if earlier is None:
+            break
+        run.append(earlier)
+    return run
+
+
+_NOT_A_NUMBER = re.compile(r"(?i)(?<![a-z])(?:nan|inf|infinity)(?![a-z])")
+
+
+def risk_row(key, state, reading, figure="n/a", detail=None):
+    return {"key": key, "title": RISK_TITLES[key], "state": state, "reading": reading, "figure": figure,
+            "detail": detail or {}}
+
+
+def _risk_na(key, reading, detail=None):
+    return risk_row(key, "na", reading, "n/a", detail)
+
+
+def _risk_cash(inc, cf, fs):
+    key = "cash"
+    ni = _by_day(inc, "Net Income", "Net Income Common Stockholders")
+    ocf = _by_day(cf, "Operating Cash Flow", "Cash Flow From Continuing Operating Activities")
+    both = set(ni) & set(ocf)
+    if not both:
+        return _risk_na(key, "Yahoo has no net income and cash from operations for the same year, so profit cannot be set "
+                             "against cash.")
+    d0 = max(both)
+    if ni[d0] <= 0:
+        return _risk_na(key, f"The company reported a loss in the year to {d0} (net income {fmt_big(ni[d0], fs)}), so "
+                             f"profit cannot be set against cash. Cash from operations was {fmt_big(ocf[d0], fs)}.",
+                        {"latest": d0})
+    run = _consecutive({d for d in both if ni[d] > 0})
+    ratios = [ocf[d] / ni[d] for d in run]
+    cum = sum(ocf[d] for d in run) / sum(ni[d] for d in run)
+    look = ratios[0] < RISK_CASH_LATEST or (len(run) >= 2 and cum < RISK_CASH_LOOK)
+    parts = [f"{_bold(f'{ratios[0]:.1f} times')} profit"] + [f"{r:.1f} times" for r in ratios[1:]]
+    return risk_row(key, "look" if look else "ok", f"Cash from operations was {_years_text(parts, run)}.",
+                    f"{ratios[0]:.1f}x", {"days": run, "ratios": ratios, "cumulative": cum})
+
+
+def _risk_pace(key, stock, flow, subject, flow_name, flow_item, days_line, missing, fs):
+    """Receivables against sales, stock against the cost of goods sold, payables against the cost of goods sold: how many days
+    of the year's flow the year-end balance holds, and whether the balance has grown faster than the flow."""
+    if not stock:
+        return _risk_na(key, missing)
+    both = {d for d in stock if flow.get(d, 0.0) > 0}
+    if not both:
+        return _risk_na(key, f"Yahoo has no {flow_item} for the years in which it shows {subject.lower()}, so the two "
+                             "cannot be compared.")
+    run = _consecutive(both)
+    days = [stock[d] / flow[d] * 365 for d in run]
+    g_stock, g_flow = _change(stock, run[0]), _change(flow, run[0])
+    gap = None if g_stock is None or g_flow is None else g_stock - g_flow
+    material = days[0] >= RISK_PACE_MIN_DAYS
+    rising = len(run) >= 3 and days[0] > days[1] > days[2] and days[0] - days[2] >= RISK_DAYS_RISE
+    look = material and ((gap is not None and gap >= RISK_PACE_GAP) or rising)
+    if g_stock is not None and g_flow is not None:
+        first = f"{subject} {_moved(g_stock)} in the year to {run[0]} while {flow_name} {_moved(g_flow)}."
+    else:
+        first = (f"At the end of the year to {run[0]}, {subject.lower()} stood at {fmt_big(stock[run[0]], fs)} against "
+                 f"{flow_name} of {fmt_big(flow[run[0]], fs)} for the year.")
+    series = _bold(", then ".join(f"{x:.0f}" for x in reversed(days)))
+    return risk_row(key, "look" if look else "ok", f"{first} {days_line.format(series)}", f"{days[0]:.0f} d",
+                    {"days": days, "run": run, "g_stock": g_stock, "g_flow": g_flow, "gap": gap, "material": material,
+                     "rising": rising})
+
+
+def _risk_intangibles(bal, fs):
+    key = "intangibles"
+    assets = _by_day(bal, "Total Assets")
+    intang = _by_day(bal, "Goodwill And Other Intangible Assets")
+    if not intang:                                    # build it from the two parts, whichever of them Yahoo shows
+        gw, other = _by_day(bal, "Goodwill"), _by_day(bal, "Other Intangible Assets")
+        intang = {d: gw.get(d, 0.0) + other.get(d, 0.0) for d in set(gw) | set(other)}
+    if not intang:
+        return _risk_na(key, "Yahoo shows no goodwill or intangible-assets line for this company. That usually means it has "
+                             "none, but Yahoo does not say so.")
+    both = {d for d in intang if assets.get(d, 0.0) > 0}
+    if not both:
+        return _risk_na(key, "Yahoo has no total assets for the same year, so the share of assets cannot be worked out.")
+    d0 = max(both)
+    g = max(intang[d0], 0.0)
+    share = g / assets[d0]
+    before = _year_before(sorted(both), d0)
+    share_before = None if before is None else max(intang[before], 0.0) / assets[before]
+    equity = _by_day(bal, "Stockholders Equity", "Common Stock Equity").get(d0)
+    eq_share = g / equity if equity is not None and equity > 0 else None
+    tbv = _by_day(bal, "Tangible Book Value").get(d0)
+    if tbv is None and equity is not None:
+        tbv = equity - g
+    shares = _by_day(bal, "Ordinary Shares Number", "Share Issued").get(d0)
+    tbv_ps = tbv / shares if tbv is not None and shares is not None and shares > 0 else None
+    look = share >= RISK_INTANG_ASSETS or (eq_share is not None and eq_share >= RISK_INTANG_EQUITY) \
+        or (tbv is not None and tbv < 0)
+    text = f"Goodwill and other intangibles are {_bold(_pct(share))} of total assets"
+    text += f" ({_pct(share_before)} a year earlier)" if share_before is not None else ""
+    text += f" and {_bold(_pct(eq_share))} of shareholders' equity." if eq_share is not None else "."
+    if equity is not None and equity <= 0:
+        text += " Shareholders' equity is zero or negative."
+    if tbv_ps is not None:
+        text += f" Tangible book value is {_bold(_signed_price(tbv_ps, fs))} a share."
+    elif tbv is not None:
+        text += f" Tangible book value is {_bold(fmt_big(tbv, fs))}."
+    return risk_row(key, "look" if look else "ok", text, _pct(share),
+                    {"day": d0, "share": share, "share_before": share_before, "eq_share": eq_share, "tbv": tbv,
+                     "tbv_per_share": tbv_ps})
+
+
+def _risk_oneoffs(inc, fs):
+    key = "oneoffs"
+    ni = _by_day(inc, "Net Income Common Stockholders", "Net Income")
+    norm = _by_day(inc, "Normalized Income")
+    unusual = _by_day(inc, "Total Unusual Items")
+    if not norm:
+        return _risk_na(key, "Yahoo gives no normalised profit for this company, so one-off items cannot be told apart from "
+                             "the rest.")
+    both = {d for d in norm if ni.get(d, 0.0) != 0}
+    if not both:
+        return _risk_na(key, "Yahoo has no reported profit, or it is zero, in the years with a normalised profit, so the two "
+                             "cannot be compared.")
+    run = _consecutive(both)
+    gaps = [(ni[d] - norm[d]) / abs(ni[d]) for d in run]
+    big = [abs(x) >= RISK_ONEOFF for x in gaps]
+    look = big[0] or sum(big) >= 2
+    g0 = gaps[0]
+    if round(g0 * 100, 1) == 0:
+        text = f"Reported profit and Yahoo's normalised profit were the same in the year to {run[0]}."
+    else:
+        text = (f"Reported profit was {_bold(_pct(abs(g0)))} {'above' if g0 > 0 else 'below'} Yahoo's normalised profit in the "
+                f"year to {run[0]}.")
+        if big[0]:
+            text += " One-off gains lifted it." if g0 > 0 else " One-off charges held it down."
+    if look and len(run) >= 2:
+        text += f" The gap was {RISK_ONEOFF * 100:.0f}% or more in {sum(big)} of the last {len(run)} years."
+    u = unusual.get(run[0])
+    if u:
+        text += f" Unusual items before tax: {fmt_big(abs(u), fs)} ({'a gain' if u > 0 else 'a charge'})."
+    return risk_row(key, "look" if look else "ok", text, _pct(abs(g0)),
+                    {"days": run, "gaps": gaps, "unusual": u})
+
+
+def _risk_tax(inc):
+    key = "tax"
+    pretax, tax = _by_day(inc, "Pretax Income"), _by_day(inc, "Tax Provision")
+    both = set(pretax) & set(tax)
+    if not both:
+        return _risk_na(key, "Yahoo has no tax figure next to profit before tax, so the tax rate cannot be worked out.")
+    d0 = max(both)
+    if pretax[d0] <= 0:
+        return _risk_na(key, f"Profit before tax was zero or negative in the year to {d0}, so a tax rate means little.",
+                        {"latest": d0})
+    run = _consecutive({d for d in both if pretax[d] > 0})
+    rates = [tax[d] / pretax[d] for d in run]
+
+    def shown(r):
+        return f"a credit of {_pct(abs(r))}" if r < 0 else _pct(r)
+
+    parts = [f"{_bold(shown(rates[0]))} of profit before tax"] + [shown(r) for r in rates[1:]]
+    return risk_row(key, "look" if rates[0] < RISK_TAX_LOW else "ok", f"Tax was {_years_text(parts, run)}.",
+                    _pct(rates[0]), {"days": run, "rates": rates})
+
+
+def _risk_sbc(cf, fs):
+    key = "sbc"
+    sbc = _by_day(cf, "Stock Based Compensation")
+    ocf = _by_day(cf, "Operating Cash Flow", "Cash Flow From Continuing Operating Activities")
+    if not sbc:
+        return _risk_na(key, "Yahoo has no share-based pay line for this company. For Indian companies it is often missing.")
+    both = set(sbc) & set(ocf)
+    if not both:
+        return _risk_na(key, "Yahoo has no cash from operations for the years with a share-based pay figure.")
+    d0 = max(both)
+    if ocf[d0] <= 0:
+        return _risk_na(key, f"Cash from operations was zero or negative in the year to {d0}, so share-based pay "
+                             f"({fmt_big(sbc[d0], fs)}) cannot be set against it.", {"latest": d0})
+    run = _consecutive({d for d in both if ocf[d] > 0})
+    shares = [max(sbc[d], 0.0) / ocf[d] for d in run]
+    parts = [f"{_bold(_pct(shares[0]))} of cash from operations"] + [_pct(s) for s in shares[1:]]
+    return risk_row(key, "look" if shares[0] >= RISK_SBC_OCF else "ok",
+                    f"Share-based pay was {_years_text(parts, run)}.", _pct(shares[0]), {"days": run, "shares": shares})
+
+
+def _risk_claims(bal, fs):
+    key = "claims"
+    minority = _by_day(bal, "Minority Interest")
+    pref = _by_day(bal, "Preferred Stock", "Preferred Securities Outside Stock Equity")
+    if not minority and not pref:
+        return _risk_na(key, "Yahoo shows neither a minority-interest nor a preferred-share line for this company. That "
+                             "usually means there are none, but Yahoo does not say so.")
+    d0 = max(set(minority) | set(pref))
+    mi, pf = max(minority.get(d0, 0.0), 0.0), max(pref.get(d0, 0.0), 0.0)
+    total = mi + pf
+    if total == 0:
+        return risk_row(key, "ok", f"The balance sheet shows no minority interest or preferred shares in the year to {d0}.",
+                        "0%", {"day": d0, "total": 0.0, "share": 0.0})
+    gross = _by_day(bal, "Total Equity Gross Minority Interest").get(d0)
+    if gross is None:
+        own = _by_day(bal, "Stockholders Equity", "Common Stock Equity").get(d0)
+        gross = None if own is None else own + mi
+    share = total / gross if gross is not None and gross > 0 else None
+    items = []
+    if d0 in minority:
+        items.append(f"minority interest of {_bold(fmt_big(mi, fs))}")
+    if d0 in pref:
+        items.append(f"preferred shares of {_bold(fmt_big(pf, fs))}")
+    text = f"In the year to {d0} the balance sheet shows {' and '.join(items)}"
+    if share is not None:
+        text += f", together {_bold(_pct(share))} of total equity."
+    else:
+        text += ". Total equity is not available, so their share of it cannot be worked out."
+    state = "na" if share is None else "look" if share >= RISK_CLAIMS else "ok"
+    return risk_row(key, state, text, "n/a" if share is None else _pct(share), {"day": d0, "total": total, "share": share})
+
+
+RISK_TEXT = {                      # key -> (why it matters, where to look, when the row says "look closer")
+    "cash": (
+        "Profit is an accounting figure; cash is what actually arrives. When profit keeps running ahead of cash, the "
+        "difference is usually money still owed by customers or tied up in stock, and it can reverse.",
+        "The cash flow statement: the lines for change in receivables and change in inventory.",
+        f"Cash from operations was under {RISK_CASH_LATEST:.1f} times profit in the latest year, or under "
+        f"{RISK_CASH_LOOK:.1f} times over the years shown (when there are two or more)."),
+    "receivables": (
+        "Sales are counted when the goods are delivered, not when the money arrives. If receivables grow much faster than "
+        "sales, customers may be paying later, or sales may have been brought forward or booked on easy terms. Money that "
+        "is never collected is written off later.",
+        "The balance sheet line for receivables and, in the notes, how old they are and how much is set aside for bad debts.",
+        f"Receivables grew {RISK_PACE_GAP * 100:.0f} points or more faster than sales in the latest year, or the days to "
+        f"collect rose in each of the last two years and by {RISK_DAYS_RISE} days or more in all. Not used when it takes "
+        f"under {RISK_PACE_MIN_DAYS} days to collect."),
+    "inventory": (
+        "Stock that grows faster than the cost of what is being sold may not sell at full price. Unsold goods are written "
+        "down later, and the write-down comes out of profit.",
+        "The balance sheet line for inventory and the inventory note: raw materials, work in progress, finished goods and "
+        "any write-downs.",
+        f"Inventory grew {RISK_PACE_GAP * 100:.0f} points or more faster than the cost of goods sold in the latest year, or "
+        f"the days of stock rose in each of the last two years and by {RISK_DAYS_RISE} days or more in all. Not used when "
+        f"stock is under {RISK_PACE_MIN_DAYS} days."),
+    "payables": (
+        "Paying suppliers later keeps cash in the company, so cash from operations looks better for a while. The effect "
+        "reverses if suppliers ask for faster payment, and it can also mean the company is short of cash.",
+        "The balance sheet line for accounts payable and the cash flow line for change in payables.",
+        f"Payables grew {RISK_PACE_GAP * 100:.0f} points or more faster than the cost of goods sold in the latest year, or "
+        f"the days to pay rose in each of the last two years and by {RISK_DAYS_RISE} days or more in all. Not used when it "
+        f"takes under {RISK_PACE_MIN_DAYS} days to pay."),
+    "intangibles": (
+        "Goodwill is what a company paid for other businesses above the value of their assets, and intangibles are things "
+        "such as brands and licences. They can be written down if a deal or a brand disappoints, and a write-down cuts "
+        "equity and profit without any cash leaving.",
+        "The balance sheet lines for goodwill and intangible assets, and the notes on impairment testing.",
+        f"Goodwill and other intangibles are {RISK_INTANG_ASSETS * 100:.0f}% or more of total assets, or "
+        f"{RISK_INTANG_EQUITY * 100:.0f}% or more of shareholders' equity, or tangible book value is below zero."),
+    "oneoffs": (
+        "A gain from selling an asset or a tax credit can lift one year's profit without being repeatable, and a large "
+        "write-off can hide what the business really earns. Yahoo works out a normalised profit that leaves such items out.",
+        "The income statement lines for gains and losses on sales, impairments and other items, and the company's own note "
+        "on exceptional items.",
+        f"Reported profit was {RISK_ONEOFF * 100:.0f}% or more away from Yahoo's normalised profit in the latest year, or "
+        "in two of the years shown."),
+    "tax": (
+        "A tax holiday, past losses being used up or a one-off credit can make the tax bill small for a few years. When "
+        "it returns to the normal rate, profit falls even if the business does not change.",
+        "The income tax note: it reconciles the statutory rate to the rate the company actually paid.",
+        f"Tax was under {RISK_TAX_LOW * 100:.0f}% of profit before tax in the latest year (or a credit)."),
+    "sbc": (
+        "Pay in shares does not use cash, so it is added back in cash from operations and free cash flow looks bigger. "
+        "The cost is carried by shareholders, whose slice of the company shrinks when new shares are issued.",
+        "The cash flow line for stock-based compensation, and the share count over the years.",
+        f"Share-based pay was {RISK_SBC_OCF * 100:.0f}% or more of cash from operations in the latest year."),
+    "claims": (
+        "Minority shareholders in a subsidiary own part of its profit and assets, and preferred shareholders are paid before "
+        "ordinary shareholders. Consolidated revenue and cash flow include all of it, but only part belongs to you.",
+        "The balance sheet lines for minority (non-controlling) interest and preferred stock, and the note on subsidiaries.",
+        f"Minority interest and preferred shares together were {RISK_CLAIMS * 100:.0f}% or more of total equity."),
+}
+RISK_BLIND = {                     # market -> (intro, [(what, where)]): the risks that never appear in a statement
+    "IN": ("These can hurt a company and never appear in the figures above. For an Indian stock, read them yourself:",
+           (("Promoter shares pledged for loans", "NSE or BSE company page, shareholding pattern."),
+            ("Court cases and guarantees", "Annual report, note on contingent liabilities."),
+            ("Deals with related companies", "Annual report, note on related-party transactions."),
+            ("The auditor's remarks", "First pages of the annual report: the independent auditor's report."),
+            ("Loans to group companies", "Annual report, notes on loans and investments."))),
+    "US": ("These can hurt a company and never appear in the figures above. For a US stock, read them in the annual report "
+           "(Form 10-K), and see the filings listed under Context:",
+           (("What management says could go wrong", "Item 1A, Risk Factors."),
+            ("Lawsuits, guarantees and purchase commitments", "The note on commitments and contingencies."),
+            ("Dependence on a few customers or suppliers", "The notes on concentrations and on segments."),
+            ("The auditor's remarks", "The report of the independent auditor, including any critical audit matters."),
+            ("Loan conditions", "The note on debt: covenants, and what happens if one is broken."))),
+    None: ("These can hurt a company and never appear in the figures above. Read them in the company's own annual report:",
+           (("Court cases and guarantees", "The note on contingent liabilities."),
+            ("Deals with related companies", "The note on related-party transactions."),
+            ("The auditor's remarks", "The independent auditor's report at the front of the accounts."),
+            ("Loans to group companies", "The notes on loans and investments."),
+            ("Shares pledged by the owners", "The stock exchange's shareholding disclosure, where there is one."))),
+}
+RISK_HELP = (
+    "**Cash against profit:** cash from operations divided by net income, for up to three years in a row.",
+    "**Receivables, stock, payables:** the year-end balance divided by the year's sales (receivables) or cost of goods "
+    "sold (stock and payables), times 365, which gives days. The row also sets the balance's growth beside the growth of "
+    "sales or of the cost of goods sold. A row is looked at only when it holds at least "
+    f"{RISK_PACE_MIN_DAYS} days.",
+    "**Goodwill and other intangibles:** Yahoo's own line, or goodwill plus other intangible assets when it has no combined "
+    "line, against total assets and shareholders' equity. Tangible book value is Yahoo's figure, or equity less "
+    "intangibles, divided by the share count.",
+    "**One-offs:** reported net income against Yahoo's normalised income, which removes the unusual items Yahoo can see.",
+    "**Tax:** the tax charge divided by profit before tax, for years with a profit before tax.",
+    "**Share-based pay:** the cash flow statement's stock-based compensation divided by cash from operations.",
+    "**Other owners:** minority (non-controlling) interest plus preferred shares, divided by total equity including the "
+    "minority.",
+    "**Cannot be checked:** Yahoo has no figure for it (a missing line is not read as zero), or the year it needs is not "
+    "one of the neighbouring annual statements. A year that is missing is never bridged.",
+    "Every cut-off is a rule of thumb, not a calibrated test. A company can pass all nine and still have a problem, and "
+    "can be flagged on several and be fine.",
+)
+RISK_RESEARCH = (
+    "Why these figures are shown and not scored: studies of US companies found that, on average, firms whose profits ran "
+    "well ahead of their cash flow went on to earn weaker returns (Sloan, 1996), and a model for spotting companies that "
+    "had manipulated their reported earnings uses, among other things, receivables growing faster than sales (Beneish, "
+    "1999). Goodwill write-downs have been found to come late (Li and Sloan, 2017). Those are averages from older samples, "
+    "published patterns have tended to weaken once they became known (McLean and Pontiff, 2016), and none of it says "
+    "anything about this particular company."
+)
+
+
+def hidden_risks(snap, m):
+    """The nine checks for one company, from the annual statements in its snapshot. Information only. -> {rows, counts,
+    notes, latest, market}; every row has a state of look, ok or na, and a check that fails for any reason becomes na."""
+    snap = snap if isinstance(snap, dict) else {}
+    m = m if isinstance(m, dict) else {}
+    inc, bal, cf = snap.get("income"), snap.get("balance"), snap.get("cashflow")
+    fs = m.get("fin_sym") or "$"
+    revenue = _by_day(inc, "Total Revenue", "Operating Revenue")
+    cogs = _by_day(inc, "Cost Of Revenue", "Reconciled Cost Of Revenue")
+    work = {
+        "cash": lambda: _risk_cash(inc, cf, fs),
+        "receivables": lambda: _risk_pace(
+            "receivables", _by_day(bal, "Accounts Receivable", "Receivables", "Gross Accounts Receivable"), revenue,
+            "Receivables", "sales", "sales figure", "It took {} days to collect.",
+            "Yahoo shows no receivables line for this company. A business that is paid at the till has none.", fs),
+        "inventory": lambda: _risk_pace(
+            "inventory", _by_day(bal, "Inventory"), cogs, "Inventory", "the cost of goods sold", "cost-of-goods-sold figure",
+            "Days of stock held: {}.",
+            "Yahoo shows no inventory line for this company, which is normal for a business that holds no stock.", fs),
+        "payables": lambda: _risk_pace(
+            "payables", _by_day(bal, "Accounts Payable", "Payables"), cogs, "Payables", "the cost of goods sold",
+            "cost-of-goods-sold figure", "It took {} days to pay its suppliers.",
+            "Yahoo shows no accounts payable line for this company.", fs),
+        "intangibles": lambda: _risk_intangibles(bal, fs),
+        "oneoffs": lambda: _risk_oneoffs(inc, fs),
+        "tax": lambda: _risk_tax(inc),
+        "sbc": lambda: _risk_sbc(cf, fs),
+        "claims": lambda: _risk_claims(bal, fs),
+    }
+    rows = []
+    for key, _ in RISK_CHECKS:
+        try:
+            row = work[key]()
+            if _NOT_A_NUMBER.search(f"{row['reading']} {row['figure']}"):
+                raise ValueError("a figure was not a finite number")        # figures too large or odd to use: say so, not 'nan'
+            rows.append(row)
+        except Exception as exc:  # noqa: BLE001 - one check that cannot be worked out must never take the others with it
+            rows.append(_risk_na(key, "This check could not be worked out from the data Yahoo returned.",
+                                 {"error": type(exc).__name__}))
+    anchors = (set(revenue) | set(_by_day(bal, "Total Assets"))
+               | set(_by_day(cf, "Operating Cash Flow", "Cash Flow From Continuing Operating Activities")))
+    notes = []
+    if not anchors:
+        notes.append("Yahoo returned no annual statements for this company, so none of these checks can be worked out.")
+    if m.get("currency_mismatch"):
+        notes.append(f"Yahoo reports this company's statements in {m.get('fin_currency')} and its price in "
+                     f"{m.get('currency')}. Amounts here are in {m.get('fin_currency')}.")
+    return {"rows": rows, "counts": {s: sum(1 for r in rows if r["state"] == s) for s in RISK_STATE_ORDER},
+            "notes": notes, "latest": max(anchors) if anchors else None, "market": market_for(m)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # 4. SCORING MODEL (shared by both lenses)
 # ══════════════════════════════════════════════════════════════════════════════
 @dataclass
@@ -3918,6 +4386,39 @@ def macro_rows_html(rows):
     return "".join(out)
 
 
+_ISO_DAY = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+def rich(text):
+    """h() plus two touches for this file's own readings: **marks** become <b>, and a date is kept on one line (on a narrow phone
+    it would otherwise break at its hyphens). The text is escaped first, so nothing but these marks can ever produce a tag."""
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", h(text))
+    return _ISO_DAY.sub(r'<span style="white-space:nowrap">\1</span>', out)
+
+
+def risk_rows_html(rows):
+    """The nine checks as tap-open rows (the same rows as the pillar list), grouped as look closer, nothing unusual and cannot be
+    checked. The pill carries the number that was tested; tapping a row says why it matters, where to look and what trips it."""
+    out = ['<div class="sa-rows">']
+    for state in RISK_STATE_ORDER:
+        group = [r for r in rows if r["state"] == state]
+        if not group:
+            continue
+        out.append(f'<div class="sa-group"><span>{h(RISK_GROUPS[state])}</span><small>{len(group)}</small></div>')
+        for r in group:
+            why, where, rule = RISK_TEXT[r["key"]]
+            head = (f'<div class="sa-rt"><div><span class="sa-pn">{h(r["title"])}</span>'
+                    f'<div class="sa-pm">{rich(r["reading"])}</div></div>'
+                    f'<span class="sa-sc">{h(r["figure"])}</span><span class="sa-chev">&rsaquo;</span></div>')
+            note = (f'<div><b>Why it matters.</b> {h(why)}</div>'
+                    f'<div style="margin-top:.4rem"><b>Where to look.</b> {h(where)}</div>'
+                    f'<div style="margin-top:.4rem"><b>Flagged when.</b> {h(rule)}</div>')
+            out.append(f'<details class="sa-row sa-{RISK_KIND[state]}"><summary>{head}</summary>'
+                       f'<div class="sa-note">{note}</div></details>')
+    out.append("</div>")
+    return "".join(out)
+
+
 def style_chart(fig, height=300):
     """Phone-sized chart: short, tight margins, legend underneath, and nothing that grabs a finger (no drag, no zoom)."""
     fig.update_layout(height=height, margin=dict(l=8, r=8, t=48, b=8), dragmode=False, title_font_size=14,
@@ -4309,6 +4810,32 @@ def show_stress(rows):
     for r in rows:
         st.markdown(esc(f"{STATUS_ICON[r['status']]} **{r['name']}.** {r['reading']}"))
         st.caption(esc(r["detail"]))
+
+
+def show_risks(risks, m):
+    """The Hidden risks tab: the nine checks, then what no statement can show for this market. Information only."""
+    st.subheader("Beyond the balance sheet")
+    st.caption(esc(RISK_INTRO))
+    if risks is None:
+        say("info", "These checks could not be worked out from the data Yahoo returned. The rest of the screen is unaffected.")
+    else:
+        for note in risks["notes"]:
+            say("info", note)
+        c = risks["counts"]
+        st.markdown(f"**{c['look']} look closer · {c['ok']} nothing unusual · {c['na']} cannot be checked**")
+        show_html(risk_rows_html(risks["rows"]))
+        if risks.get("latest"):
+            st.caption(esc(f"Worked out from the annual statements Yahoo holds, the newest for the year to {risks['latest']}."))
+    st.caption(esc(RISK_STRESS_POINTER))
+    intro, items = RISK_BLIND.get(market_for(m), RISK_BLIND[None])
+    st.subheader("What no statement here can show")
+    st.caption(esc(intro))
+    for what, where in items:
+        st.markdown(esc(f"- **{what}.** {where}"))
+    with st.expander("How these are worked out, and what the research says"):
+        for line in RISK_HELP:
+            st.markdown(esc(f"- {line}"))
+        st.caption(esc(RISK_RESEARCH))
 
 
 def macro_dataframe(rows):
@@ -4924,12 +5451,15 @@ def render_public(m, cfg):
         pass
 
     flagged = bool(stress) and any(r["status"] == "risk" for r in stress)
+    risks = m.get("risks")
+    looks = ((risks or {}).get("counts") or {}).get("look", 0)
     show_ctx = bool(cfg.get("show_context"))
-    tab_names = ["Scorecard", "Valuation", "Stress tests" + (" ⚠" if flagged else "")]
+    tab_names = ["Scorecard", "Valuation", "Stress tests" + (" ⚠" if flagged else ""),
+                 "Hidden risks" + (f" ({looks})" if looks else "")]
     if show_ctx:
         tab_names.append("Context")
     tabs = st.tabs(tab_names + ["Inputs"])
-    t1, t2, t3, t4 = tabs[0], tabs[1], tabs[2], tabs[-1]
+    t1, t2, t3, t5, t4 = tabs[0], tabs[1], tabs[2], tabs[3], tabs[-1]
     with t1:
         show_scorecard(pillars, f"{m['ticker']}_scorecard{'_reduced' if m.get('reduced') else ''}.csv",
                        "Pillar scores (1 = poor, 5 = excellent)")
@@ -4940,8 +5470,13 @@ def render_public(m, cfg):
             say("info", "The stress tests could not be computed from the data Yahoo returned.")
         else:
             show_stress(stress)
+    with t5:
+        try:
+            show_risks(risks, m)
+        except Exception as exc:  # noqa: BLE001 - an optional extra must never stop the screen
+            say("info", f"The hidden-risks tab could not be built ({type(exc).__name__}). The screen above is unaffected.")
     if show_ctx:
-        with tabs[3]:
+        with tabs[4]:
             try:
                 with st.spinner("Fetching sector and market prices (the first load can be slow; later loads use a cache)..."):
                     ctx = collect_context(m, cfg)
@@ -5573,6 +6108,10 @@ def run_public(cfg):
         m["stress"] = stress_inputs(snap, m)
     except Exception:  # noqa: BLE001 - the stress tests are an optional extra: never let them stop the screen
         m["stress"] = None
+    try:
+        m["risks"] = hidden_risks(snap, m)
+    except Exception:  # noqa: BLE001 - the hidden-risk checks are an optional extra too: never let them stop the screen
+        m["risks"] = None
     try:
         m["lb_src"] = lookback_source(snap, m)
     except Exception as exc:  # noqa: BLE001 - the look-back is an optional extra: never let it stop the screen
