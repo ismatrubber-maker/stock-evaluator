@@ -136,6 +136,18 @@ or entry price changes, and nothing new is fetched from Yahoo:
                      related companies and the auditor's remarks for an Indian stock; the sections of the annual report for a US stock),
                      with where to read each one.
 
+Version 2.10.1 makes the app tougher when Yahoo's quote service does not answer. Nothing in the model, the scores, the labels, the gates
+or the entry price changes:
+  * Asks again    - when the quote service refuses, or answers without a price, or without any earnings figure although the income
+                     statement shows earnings, the app waits four seconds and asks once more, on a new request and with a fresh crumb (the
+                     access token Yahoo hands out before it answers a quote request). A whole answer on either ask is used and kept for an
+                     hour, as before.
+  * No half answers - an answer that is still incomplete on the second ask is used for that run but never kept, so the one-hour memory
+                     cannot hold a half answer and the next run asks Yahoo again.
+  * Which step    - the Why line of the reduced-data note says that the quote service was asked twice and which step Yahoo refused, with
+                     the status it answered (the crumb or the quote itself), read from what the Yahoo library logs, so a refusal is no
+                     longer a guess. Nothing extra is asked of Yahoo for it.
+
 Design rules
   * Nothing is invented. A metric that cannot be sourced shows "n/a", is left out of the score and
     the remaining weights are rescaled. Data coverage is shown next to every score.
@@ -149,8 +161,10 @@ from __future__ import annotations
 import html as html_lib
 import inspect
 import json
+import logging
 import math
 import re
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -194,11 +208,13 @@ REBUILD_PERIOD = "1y"          # price history asked for when the quote service 
 REBUILD_STALE_DAYS = 10        # a last close older than this means the symbol is not trading (delisted or suspended)
 REBUILD_PS_MIN = 0.05          # market cap / revenue outside this band means the price and the statements are
 REBUILD_PS_MAX = 200.0         # probably in different currencies (an ADR, for example), so price-based figures are left out
+QUOTE_TRIES = 2                # asks of the quote service in one run before the answer is judged (version 2.10.1)
+QUOTE_RETRY_PAUSE = 4.0        # seconds between two asks: a refusal is often a short rate-limit window
 YAHOO_SECTORS = ("Technology", "Financial Services", "Healthcare", "Consumer Cyclical", "Consumer Defensive", "Industrials",
                  "Basic Materials", "Energy", "Utilities", "Real Estate", "Communication Services")     # Yahoo's eleven names
 
 # Macro overlay (version 2). All of it is optional and off by default.
-APP_VERSION = "2.10.0 (a Hidden risks tab: nine checks on what the balance sheet does not say on its face, with the numbers behind each, and a list of what no statement can show; the valuation sliders are locked until you unlock them, so a stray touch cannot change a number; the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
+APP_VERSION = "2.10.1 (asks Yahoo's quote service a second time when it refuses or answers with holes, never keeps a half answer for an hour, and names the step Yahoo refused in the reduced-data note; a Hidden risks tab: nine checks on what the balance sheet does not say on its face, with the numbers behind each, and a list of what no statement can show; the valuation sliders are locked until you unlock them, so a stray touch cannot change a number; the look-back shows what the price did over the next one and two years beside the change in EPS and in P/E; the look-back works out EPS from net income when Yahoo sends none, and says what Yahoo did send when there is nothing to look back on; a look-back on the Valuation tab: what the price needed at each recent year-end against the earnings that came; the pinned strip reads on any phone setting and the text in the valuation boxes is larger; a way round a missing earnings figure, and a line saying what Yahoo sent when no valuation can be made; valuation views: what the price needs, bear/base/bull, long-horizon what-if; SEC email box at the top of Settings; filing notes at the top of US results; live valuation sliders; phone layout, macro, context, filings and company search)"
 MACRO_TTL = 3 * 60 * 60        # seconds fetched macro data stays cached
 HTTP_TIMEOUT = 10              # seconds to wait for FRED before giving up on it
 REQ_RETURN_MIN = 0.08          # a rate-linked required return is held inside this band
@@ -304,10 +320,20 @@ class QuoteRefused(DataError):
     statements, the price history and Yahoo's search may still answer, so a snapshot can be rebuilt from them. `why` is
     one plain line for the Technical details box, and `rate_limited` says whether Yahoo named rate limiting."""
 
-    def __init__(self, message, why="", rate_limited=False):
+    def __init__(self, message, why="", rate_limited=False, steps=""):
         super().__init__(message)
         self.why = why
         self.rate_limited = rate_limited
+        self.steps = steps                     # which step Yahoo refused, from what yfinance logged (version 2.10.1)
+
+
+class QuoteHalf(DataError):
+    """Yahoo's quote service answered, but with a hole a whole answer does not have (see quote_half). `snapshot` is what could be built
+    from the answer. It is raised, not returned, so that nothing is cached: the next run asks Yahoo again."""
+
+    def __init__(self, message, snapshot):
+        super().__init__(message)
+        self.snapshot = snapshot
 
 
 class PartsIncomplete(DataError):
@@ -548,28 +574,166 @@ def statement_frames(tk):
     return frames, errors
 
 
-@st.cache_data(ttl=CACHE_TTL, max_entries=64, show_spinner=False)
-def fetch_quote_snapshot(ticker: str) -> dict:
-    """Info and the three annual statements from Yahoo. Raises QuoteRefused (so nothing is cached) when Yahoo's quote
-    service raises or answers with almost nothing."""
-    tk = yf.Ticker(ticker)
+class YahooLogCatcher(logging.Handler):
+    """Collects what yfinance logs (warnings and errors only, and only on the thread that asks) while one question is put to Yahoo. The
+    library swallows most refusals and hands back an almost empty answer, so this is how the app learns which step Yahoo refused. It is
+    attached for the length of one question and always taken off again (see ask_info)."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.records = []                      # [(level number, text cut to 300 characters)], twelve at most
+        self._thread = threading.get_ident()
+
+    def emit(self, record):
+        try:
+            if record.thread == self._thread and len(self.records) < 12:
+                self.records.append((record.levelno, _text(record.getMessage(), 300)))
+        except Exception:  # noqa: BLE001 - a logging problem must never reach the screen
+            pass
+
+
+def ask_info(tk):
+    """One question to Yahoo's quote service -> (info, error, records). `error` is the exception it raised, else None. `records` is what
+    yfinance logged on this thread meanwhile (YahooLogCatcher). The catcher is always taken off the logger again."""
+    catcher = YahooLogCatcher()
+    log = logging.getLogger("yfinance")
+    log.addHandler(catcher)
     try:
-        info = tk.info
+        return tk.info, None, catcher.records
     except Exception as exc:  # noqa: BLE001 - yfinance raises when Yahoo rate-limits
-        why = f"{type(exc).__name__}: {_text(str(exc), 100)}"
-        limited = re.search(r"RateLimit|Too Many Requests|\b429\b", why) is not None
-        raise QuoteRefused(f"Yahoo's quote service raised an error for '{ticker}' ({why}).", why, limited) from None
+        return None, exc, catcher.records
+    finally:
+        log.removeHandler(catcher)
+
+
+HTTP_WORDS = {401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 429: "Too Many Requests", 500: "Internal Server Error",
+              502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
+STATUS_IN_LOG = re.compile(r"(?<![\w.])([45]\d\d)(?![\w.])")
+
+
+def refusal_steps(records):
+    """What yfinance logged while it asked for one quote -> (text, rate_limited). The text names the step Yahoo refused and the status it
+    answered with, for the Why line: "crumb step: 429 Too Many Requests; quote step: 401 Unauthorized". The crumb is the access token
+    Yahoo hands out before it answers a quote request, and the library asks for it first. Only a status number and a word from
+    HTTP_WORDS are ever copied, never the logged text, so nothing a server sent can reach the screen. A line that names no status
+    says nothing."""
+    found = {"crumb step": [], "quote step": []}
+    limited = False
+    for record in records if isinstance(records, (list, tuple)) else ():
+        if not (isinstance(record, (list, tuple)) and len(record) == 2 and isinstance(record[0], int) and isinstance(record[1], str)):
+            continue
+        level, text = record
+        lower = text.lower()
+        if level >= logging.ERROR:
+            step = "quote step"
+        elif level >= logging.WARNING and ("crumb" in lower or "cookie" in lower):
+            step = "crumb step"
+        else:
+            continue
+        hit = STATUS_IN_LOG.search(text)
+        code = int(hit.group(1)) if hit else (429 if "too many requests" in lower else None)
+        if code is None:
+            continue
+        limited = limited or code == 429
+        label = f"{code} {HTTP_WORDS[code]}" if code in HTTP_WORDS else str(code)
+        if label not in found[step]:
+            found[step].append(label)
+    parts = [f"{step}: {' and '.join(labels)}" for step, labels in found.items() if labels]
+    return "; ".join(parts)[:160], limited
+
+
+def refusal_why(why, steps, tries, pause):
+    """The Why line of a refusal: what the quote service did, then in brackets how often it was asked and which step it refused."""
+    notes = []
+    if tries > 1:
+        notes.append(("asked twice" if tries == 2 else f"asked {tries} times") + f", {pause:g} seconds apart")
+    if steps:
+        notes.append(steps)
+    return f"{why} ({'; '.join(notes)})" if notes else why
+
+
+def forget_yahoo_crumb(tk):
+    """Make yfinance fetch a fresh crumb on its next request. After a refusal it can be left holding Yahoo's error text where the crumb
+    should be, and one crumb is shared by every session on this server. It touches one private attribute of the library, so any
+    surprise (another layout, no such attribute) only means that nothing is cleared. True when a crumb was cleared."""
+    try:
+        data = tk._data
+        if getattr(data, "_crumb", None) is None:
+            return False
+        data._crumb = None
+        return True
+    except Exception:  # noqa: BLE001 - a library that keeps its crumb another way is left alone
+        return False
+
+
+def pause_between_asks(seconds):
+    """Wait between two asks of Yahoo. A function of its own so that the tests can skip the wait."""
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def quote_half(info, income):
+    """True when a quote answer that passed quote_answered still has a hole the page cannot work around: no price (a name was enough to
+    pass), or no trailing earnings per share, by any of the ways trailing_eps has, although the income statement holds annual earnings
+    per share. Yahoo sends an earnings figure for any company that earns or loses money, so a missing one means that the answer lost
+    part of itself. An ADR (price and financials in different currencies) is not asked about: the model skips per-share figures for it."""
+    if not isinstance(info, dict):
+        return False
+    price = pos(first_num(info, "currentPrice", "regularMarketPrice", "previousClose"))
+    if price is None:
+        return True
+    cur, fcur = info.get("currency"), info.get("financialCurrency")
+    if cur and fcur and cur != fcur:
+        return False
+    annual = stmt_series(income, "Diluted EPS", "Basic EPS")
+    return bool(annual) and trailing_eps(info, price, annual)[0] is None
+
+
+def ask_quote_once(ticker, again=False):
+    """One ask of Yahoo for a symbol: the quote service, then the three annual statements -> the snapshot. Raises QuoteRefused when the
+    quote service raises or sends back almost nothing, and QuoteHalf (which carries the snapshot) when it answers with a hole (see
+    quote_half). `again` is True for the second ask, which starts on a new Ticker and with a fresh crumb."""
+    tk = yf.Ticker(ticker)
+    if again:
+        forget_yahoo_crumb(tk)
+    info, error, records = ask_info(tk)
+    steps, limited = refusal_steps(records)
+    if error is not None:
+        why = f"{type(error).__name__}: {_text(str(error), 100)}"
+        limited = limited or re.search(r"RateLimit|Too Many Requests|\b429\b", why) is not None
+        raise QuoteRefused(f"Yahoo's quote service raised an error for '{ticker}' ({why}).", why, limited, steps)
     if not quote_answered(info):
         n = len(info) if isinstance(info, dict) else 0
         why = f"the quote service sent back {n} field{'' if n == 1 else 's'} and no usable price or name"
-        raise QuoteRefused(f"Yahoo's quote service did not answer usefully for '{ticker}' ({why}).", why)
+        raise QuoteRefused(f"Yahoo's quote service did not answer usefully for '{ticker}' ({why}).", why, limited, steps)
     frames, _ = statement_frames(tk)
-    return {
+    snap = {
         "ticker": ticker,
         "info": dict(info),
         "fetched_at": datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC"),
         **frames,
     }
+    if quote_half(info, frames["income"]):
+        raise QuoteHalf(f"Yahoo's quote service answered for '{ticker}' with a hole in the answer.", snap)
+    return snap
+
+
+@st.cache_data(ttl=CACHE_TTL, max_entries=64, show_spinner=False)
+def fetch_quote_snapshot(ticker: str) -> dict:
+    """Info and the three annual statements from Yahoo. When the quote service refuses, or answers with a hole a whole answer does not
+    have, it is asked once more after a pause, on a new Ticker and with a fresh crumb. A whole answer on either ask is returned (and
+    so cached). Raises QuoteRefused or QuoteHalf (so nothing is cached) when the last ask also fails."""
+    problem = None
+    for attempt in range(max(1, QUOTE_TRIES)):
+        if attempt:
+            pause_between_asks(QUOTE_RETRY_PAUSE)
+        try:
+            return ask_quote_once(ticker, attempt > 0)
+        except (QuoteRefused, QuoteHalf) as exc:
+            problem = exc
+    if isinstance(problem, QuoteRefused):
+        problem.why = refusal_why(problem.why, problem.steps, max(1, QUOTE_TRIES), QUOTE_RETRY_PAUSE)
+    raise problem
 
 
 @st.cache_data(ttl=CACHE_TTL, max_entries=32, show_spinner=False)
@@ -692,9 +856,12 @@ def rebuild_snapshot(ticker, refused):
 def fetch_snapshot(ticker: str) -> dict:
     """The data snapshot for one symbol. Yahoo's quote service normally answers, and the result is cached for an hour.
     When it does not, the snapshot is rebuilt from the statements, the price history and the search service, and carries
-    a "reduced" note. A rebuilt snapshot is not cached as a whole, so the next run asks the quote service again."""
+    a "reduced" note. A rebuilt snapshot is not cached as a whole, so the next run asks the quote service again. An answer that is
+    still incomplete after the second ask is used as it is, marked half=True, and is not cached either."""
     try:
         return fetch_quote_snapshot(ticker)
+    except QuoteHalf as half:
+        return dict(half.snapshot, half=True)
     except QuoteRefused as refused:
         return rebuild_snapshot(ticker, refused)
 
@@ -754,6 +921,7 @@ def extract_public_metrics(snap):
         "pb": first_num(info, "priceToBook"),
         "roe_latest": first_num(info, "returnOnEquity"),
         "reduced": snap.get("reduced"),         # None normally; a dict when the quote service was refused (version 2.4.1)
+        "half": bool(snap.get("half")),         # True when the quote answer still had a hole after the second ask (version 2.10.1)
     }
 
     # Income statement ---------------------------------------------------------
@@ -4705,10 +4873,14 @@ def received_line(m):
         return ("-" if v < 0 else "") + (fmt_big(abs(v), sym) if big else fmt_price(abs(v), sym))
 
     pe = "missing" if m.get("pe_ttm") is None else fmt_x(m["pe_ttm"])
-    return (f"What the app received for {m.get('ticker') or 'this stock'}: price {money(m.get('price'), s)}, trailing EPS "
-            f"{money(m.get('eps_ttm'), s)}, trailing P/E {pe}, net income (TTM) {money(m.get('ni_ttm'), fs, True)}. If one of them is "
-            "missing for a company that earns money, Yahoo's answer was probably incomplete. The app keeps Yahoo's answers for an "
-            "hour, so try again later, or reboot the app from Manage app to clear them. The Inputs tab lists everything it received.")
+    first = (f"What the app received for {m.get('ticker') or 'this stock'}: price {money(m.get('price'), s)}, trailing EPS "
+             f"{money(m.get('eps_ttm'), s)}, trailing P/E {pe}, net income (TTM) {money(m.get('ni_ttm'), fs, True)}. ")
+    if m.get("half"):
+        return first + ("Yahoo's answer was incomplete, and it was still incomplete when the app asked again a few seconds later, so the "
+                        "app did not keep it. Tap Run audit again in a few minutes. The Inputs tab lists everything it received.")
+    return first + ("If one of them is missing for a company that earns money, Yahoo's answer was probably incomplete. The app keeps "
+                    "Yahoo's answers for an hour, so try again later, or reboot the app from Manage app to clear them. The Inputs tab "
+                    "lists everything it received.")
 
 
 def show_forward(m, fwd, msg, cfg, rates=None, fixed=None):
